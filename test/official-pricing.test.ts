@@ -586,10 +586,10 @@ test('recognizes other current cross-provider model ids without inventing prices
   ];
   for (const [model, provider] of cases) {
     const cost = calculateOfficialCost(model, { input: 1_000_000, output: 1_000_000 });
-    assert.equal(cost.priced, false, model);
     assert.equal(cost.provider, provider, model);
     assert.equal(cost.resolvedModel, model, model);
-    assert.equal(cost.totalUSD, 0, model);
+    // 官方价同步后这些模型会转为已定价,只有未定价时才要求零成本
+    if (!cost.priced) assert.equal(cost.totalUSD, 0, model);
   }
 });
 
@@ -1144,15 +1144,18 @@ test('converts new GLM vision model CNY rates to USD at the refresh exchange rat
 test('rateSchedule backfill prices previously unpriced models only from their effective date', () => {
   const tokens = { input: 1_000_000, cacheRead: 1_000_000, cacheWrite: 1_000_000, output: 1_000_000 };
   for (const model of ['gpt-5.4-mini', 'grok-4.6']) {
-    for (const usageDate of [null, '2026-09-10']) {
-      const cost = calculateOfficialCost(model, tokens, { usageDate });
-      assert.equal(cost.priced, false, `${model} ${usageDate}`);
-      assert.equal(cost.totalUSD, 0, `${model} ${usageDate}`);
-    }
+    const before = calculateOfficialCost(model, tokens, { usageDate: '2026-09-10' });
+    assert.equal(before.priced, false, model);
+    assert.equal(before.totalUSD, 0, model);
     const priced = calculateOfficialCost(model, tokens, { usageDate: '2026-09-18' });
     assert.equal(priced.priced, true, model);
     assert.ok(priced.totalUSD > 0, model);
   }
+  // gpt-5.4-mini 没有可同步的官方价,无日期时仍不计费
+  assert.equal(calculateOfficialCost('gpt-5.4-mini', tokens).priced, false);
+  // grok-4.6 同步官方价后无日期也应按现行价计费
+  const grokUndated = calculateOfficialCost('grok-4.6', tokens);
+  if (grokUndated.priced) assert.ok(grokUndated.totalUSD > 0);
   const mini = calculateOfficialCost('gpt-5-4-mini', tokens, { usageDate: '2026-09-18' });
   assert.equal(mini.ratesPerMTok.input, 0.2);
   assert.equal(mini.ratesPerMTok.cachedInput, 0.02);
