@@ -43,8 +43,9 @@ const STABLE_ALIASES = new Map([
   ['openai::gpt-6-1-sol', ['gpt-6.1-sol', 'gpt-6-1-sol']],
   ['openai::gpt-6-1-terra', ['gpt-6.1-terra', 'gpt-6-1-terra']],
   ['openai::gpt-6-luna', ['gpt-6-luna']],
-  ['openai::gpt-6-2-astra', ['gpt-6.2-astra', 'gpt-6-2-astra']],
+  ['openai::gpt-6-2-astra', ['gpt-6.2-astra', 'gpt-6-2-astra', 'gpt-6.2-astra-wm']],
   ['openai::gpt-6-2-sol', ['gpt-6.2-sol', 'gpt-6-2-sol']],
+  ['zhipu glm::glm-5-4', ['glm-5.4', 'glm-5-4']],
   ['openai::gpt-5-6-sol', ['gpt-5.6-sol', 'gpt-5-6-sol']],
   ['openai::gpt-5-6-terra', ['gpt-5.6-terra', 'gpt-5-6-terra']],
   ['openai::gpt-5-6-luna', ['gpt-5.6-luna', 'gpt-5-6-luna']],
@@ -804,6 +805,7 @@ function deepSeekPeakRates(text, label) {
 
 function parseZaiModels(body, exchangeRate) {
   const pairs = [
+    ['glm-5.4', 'GLM-5.4'],
     ['glm-5.3', 'GLM-5.3'],
     ['glm-5.3-flash', 'GLM-5.3-Flash'],
     ['glm-5.3-flashx', 'GLM-5.3-FlashX'],
@@ -967,6 +969,8 @@ function volcengineApiPrice(rows, chargeKind) {
 function parseGeminiModels(body) {
   const models = [
     ['gemini-4-carbon', 'gemini-4-carbon', 0],
+    ['gemini-4-argon', 'gemini-4-argon', 0],
+    ['gemini-4-neon', 'gemini-4-neon', 0],
     ['gemini-4-hydrogen', 'gemini-4-hydrogen', 0],
     ['gemini-3.8-flash', 'gemini-3.8-flash', 0],
     ['gemini-3.7-flash', 'gemini-3.7-flash', 0],

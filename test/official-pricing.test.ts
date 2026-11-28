@@ -787,7 +787,36 @@ test('prices Gemini 4 Carbon through its introductory cutoff and Hydrogen at the
   assert.equal(standard.ratesPerMTok.output, 20);
   assert.equal(hydrogen.priced, true);
   assert.equal(hydrogen.ratesPerMTok.input, 1.5);
+  assert.equal(hydrogen.ratesPerMTok.cachedInput, 0.075);
   assert.equal(hydrogen.ratesPerMTok.output, 7.5);
+});
+
+test('prices Gemini 4 Argon on the Carbon cutoff schedule and Neon at the flat rate', () => {
+  const tokens = { input: 1_000_000, cacheRead: 1_000_000, output: 1_000_000 };
+  const intro = calculateOfficialCost('gemini-4-argon', tokens, { usageDate: '2026-11-30' });
+  const standard = calculateOfficialCost('gemini-4-argon', tokens, { usageDate: '2026-12-01' });
+  const neon = calculateOfficialCost('gemini-4-neon', tokens);
+
+  assert.equal(intro.ratesPerMTok.input, 2);
+  assert.equal(intro.ratesPerMTok.cachedInput, 0.1);
+  assert.equal(intro.ratesPerMTok.output, 10);
+  assert.equal(standard.ratesPerMTok.input, 4);
+  assert.equal(standard.ratesPerMTok.cachedInput, 0.2);
+  assert.equal(standard.ratesPerMTok.output, 20);
+  assert.equal(calculateOfficialCost('gemini-4-argon', tokens).ratesPerMTok.input, 2);
+  assert.equal(neon.priced, true);
+  assert.equal(neon.ratesPerMTok.input, 3);
+  assert.equal(neon.ratesPerMTok.cachedInput, 0.15);
+  assert.equal(neon.ratesPerMTok.output, 15);
+});
+
+test('recognizes GLM-5.4 from the trial center without inventing a price', () => {
+  const cost = calculateOfficialCost('glm-5.4', { input: 1_000_000, output: 1_000_000 });
+  assert.equal(cost.priced, false);
+  assert.equal(cost.provider, 'Zhipu GLM');
+  assert.equal(cost.resolvedModel, 'glm-5.4');
+  assert.equal(cost.totalUSD, 0);
+  assert.equal(calculateOfficialCost('glm-5-4', { input: 1_000_000 }).resolvedModel, 'glm-5.4');
 });
 
 test('recognizes Seedream 5.5 without inventing token prices', () => {
