@@ -63,7 +63,7 @@ try {
       consoleMessages: browserResult.messageCount
     }, null, 2));
   } finally {
-    await stopChild(app);
+    await stopChild(app, 'smoke app (cli + dev servers)');
   }
 
   if (!process.env.TOKEN_WORK_KEEP_SMOKE_DIR) {
@@ -163,7 +163,7 @@ async function runBrowserConsoleCheck(url) {
     }
     return { browser, messageCount: messages.length };
   } finally {
-    await stopChild(chrome);
+    await stopChild(chrome, 'headless browser');
     await cleanupTempDir(profileDir);
   }
 }
@@ -381,15 +381,24 @@ function safeEnv(extra = {}) {
   };
 }
 
-function stopChild(child) {
+function stopChild(child, label = 'browser smoke app') {
   if (child.exitCode != null) return Promise.resolve();
   return new Promise<void>((resolveStop, rejectStop) => {
-    const timer = setTimeout(() => {
-      stopProcessTree(child, 'SIGKILL');
-      rejectStop(new Error('browser smoke app did not exit within 5 seconds'));
-    }, 5000);
+    // SIGTERM 超时先升级 SIGKILL 并继续等待;只有 SIGKILL 后仍不退出才判定卡死
+    let escalated = false;
+    let timer: NodeJS.Timeout | null = null;
+    const giveUp = () => {
+      if (!escalated) {
+        escalated = true;
+        stopProcessTree(child, 'SIGKILL');
+        timer = setTimeout(giveUp, 5000);
+        return;
+      }
+      rejectStop(new Error(`${label} did not exit after SIGKILL`));
+    };
+    timer = setTimeout(giveUp, 5000);
     child.once('close', () => {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       resolveStop();
     });
     stopProcessTree(child, 'SIGTERM');
