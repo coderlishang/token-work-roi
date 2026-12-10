@@ -1,17 +1,17 @@
 {
   "mode": "official-cache",
-  "verifiedAt": "2026-12-08",
-  "fetchedAt": "2026-12-08T05:40:09.842Z",
+  "verifiedAt": "2026-12-10",
+  "fetchedAt": "2026-12-10T10:25:53.438Z",
   "exchangeRate": {
     "base": "USD",
     "quote": "CNY",
-    "rate": 6.679703,
+    "rate": 6.68555,
     "source": "https://www.exchangerate-api.com",
     "sourceUrl": "https://open.er-api.com/v6/latest/USD",
-    "lastUpdated": "Tue, 08 Dec 2026 00:02:31 +0000",
-    "nextUpdated": "Wed, 09 Dec 2026 00:13:01 +0000",
-    "fetchedAt": "2026-12-08T05:40:09.845Z",
-    "fetchedAtMs": 1796708409845,
+    "lastUpdated": "Thu, 10 Dec 2026 00:02:32 +0000",
+    "nextUpdated": "Fri, 11 Dec 2026 00:18:22 +0000",
+    "fetchedAt": "2026-12-10T10:25:53.440Z",
+    "fetchedAtMs": 1796898353440,
     "isFallback": false,
     "cached": false
   },
@@ -21,11 +21,11 @@
       "label": "OpenAI API pricing",
       "url": "https://openai.com/api/pricing/",
       "note": "Standard API rates; Batch, Flex, Priority, long-context and data residency modifiers are not applied by default.",
-      "fetchedAt": "2026-12-08T05:40:09.842Z",
+      "fetchedAt": "2026-12-10T10:25:53.438Z",
       "fetchStatus": "ok",
       "fetchError": null,
       "httpStatus": 200,
-      "contentLength": 836916,
+      "contentLength": 841763,
       "assets": []
     },
     {
@@ -33,11 +33,11 @@
       "label": "OpenAI Codex pricing",
       "url": "https://developers.openai.com/codex/pricing",
       "note": "Codex ChatGPT-plan credits are documented separately; API-key mode uses OpenAI API pricing.",
-      "fetchedAt": "2026-12-08T05:40:09.842Z",
-      "fetchStatus": "ok",
+      "fetchedAt": "2026-12-10T10:25:53.438Z",
+      "fetchStatus": "http-error",
       "fetchError": null,
-      "httpStatus": 200,
-      "contentLength": 751785,
+      "httpStatus": 403,
+      "contentLength": 7655,
       "assets": []
     },
     {
@@ -45,11 +45,11 @@
       "label": "OpenAI GPT-5.6 launch pricing",
       "url": "https://openai.com/index/gpt-5-6/",
       "note": "GPT-5.6 launch rates; cache write is 25% above input and cache read is 90% below input.",
-      "fetchedAt": "2026-12-08T05:40:09.842Z",
+      "fetchedAt": "2026-12-10T10:25:53.438Z",
       "fetchStatus": "parse-error",
       "fetchError": "no supported pricing rows found",
       "httpStatus": 200,
-      "contentLength": 1337099,
+      "contentLength": 1344276,
       "assets": []
     },
     {
@@ -57,11 +57,11 @@
       "label": "OpenAI GPT-6 Astra pricing",
       "url": "https://developers.openai.com/api/docs/models/gpt-6-astra",
       "note": "Standard API rates; long-context, Batch, Flex and Fast mode modifiers are not applied by default.",
-      "fetchedAt": "2026-12-08T05:40:09.842Z",
-      "fetchStatus": "parse-error",
-      "fetchError": "no supported pricing rows found",
-      "httpStatus": 200,
-      "contentLength": 499243,
+      "fetchedAt": "2026-12-10T10:25:53.438Z",
+      "fetchStatus": "http-error",
+      "fetchError": null,
+      "httpStatus": 403,
+      "contentLength": 7655,
       "assets": []
     },
     {
@@ -69,11 +69,11 @@
       "label": "OpenAI GPT-6 Sol and Luna launch pricing",
       "url": "https://openai.com/index/introducing-gpt-6-sol-and-luna/",
       "note": "GPT-6 Sol and Luna launch rates; cache write is 25% above input and cache read is 90% below input.",
-      "fetchedAt": "2026-12-08T05:40:09.842Z",
+      "fetchedAt": "2026-12-10T10:25:53.438Z",
       "fetchStatus": "parse-error",
       "fetchError": "no supported pricing rows found",
       "httpStatus": 200,
-      "contentLength": 844417,
+      "contentLength": 850621,
       "assets": []
     },
     {
@@ -81,11 +81,11 @@
       "label": "OpenAI GPT-6.1 Sol launch pricing",
       "url": "https://openai.com/index/introducing-gpt-6-1-sol/",
       "note": "GPT-6.1 Sol launch rates; cache write is 25% above input and cache read is 95% below input.",
-      "fetchedAt": "2026-12-08T05:40:09.842Z",
+      "fetchedAt": "2026-12-10T10:25:53.438Z",
       "fetchStatus": "parse-error",
       "fetchError": "no supported pricing rows found",
       "httpStatus": 200,
-      "contentLength": 563286,
+      "contentLength": 568535,
       "assets": []
     },
     {
@@ -93,11 +93,11 @@
       "label": "OpenAI GPT-6.1 Terra launch pricing",
       "url": "https://openai.com/index/introducing-gpt-6-1-terra/",
       "note": "GPT-6.1 Terra launch rates; cache write is 25% above input and cache read is 95% below input.",
-      "fetchedAt": "2026-12-08T05:40:09.842Z",
+      "fetchedAt": "2026-12-10T10:25:53.438Z",
       "fetchStatus": "parse-error",
       "fetchError": "no supported pricing rows found",
       "httpStatus": 200,
-      "contentLength": 437498,
+      "contentLength": 442231,
       "assets": []
     },
     {
@@ -105,11 +105,11 @@
       "label": "OpenAI GPT-6.2 Astra and Sol pricing",
       "url": "https://openai.com/api/pricing/",
       "note": "GPT-6.2 Astra and Sol standard API rates; cached input is 95% below input. Requests above 272k input tokens bill input at double and output at 1.5x.",
-      "fetchedAt": "2026-12-08T05:40:09.842Z",
+      "fetchedAt": "2026-12-10T10:25:53.438Z",
       "fetchStatus": "ok",
       "fetchError": null,
       "httpStatus": 200,
-      "contentLength": 836916,
+      "contentLength": 841333,
       "assets": []
     },
     {
@@ -117,23 +117,20 @@
       "label": "xAI model pricing",
       "url": "https://docs.x.ai/developers/models",
       "note": "xAI public model page lists input and output rates; no separate cached-input rate is applied by default.",
-      "fetchedAt": "2026-12-08T05:40:09.842Z",
-      "fetchStatus": "ok",
-      "fetchError": null,
-      "httpStatus": 200,
-      "contentLength": 397218,
-      "assets": []
+      "fetchedAt": "2026-12-10T10:25:53.438Z",
+      "fetchStatus": "error",
+      "fetchError": "fetch failed"
     },
     {
       "provider": "anthropic",
       "label": "Claude API pricing",
       "url": "https://claude.com/pricing",
       "note": "First-party Claude API global standard pricing; cache write defaults to 5-minute prompt caching.",
-      "fetchedAt": "2026-12-08T05:40:09.842Z",
+      "fetchedAt": "2026-12-10T10:25:53.438Z",
       "fetchStatus": "ok",
       "fetchError": null,
       "httpStatus": 200,
-      "contentLength": 1480313,
+      "contentLength": 1465311,
       "assets": []
     },
     {
@@ -141,11 +138,11 @@
       "label": "Claude Mythos 5.2 pricing",
       "url": "https://www.anthropic.com/claude/mythos",
       "note": "First-party Mythos 5.2 starting price; separate prompt-cache rates are not published.",
-      "fetchedAt": "2026-12-08T05:40:09.842Z",
+      "fetchedAt": "2026-12-10T10:25:53.438Z",
       "fetchStatus": "ok",
       "fetchError": null,
       "httpStatus": 200,
-      "contentLength": 174167,
+      "contentLength": 175132,
       "assets": []
     },
     {
@@ -153,7 +150,7 @@
       "label": "DeepSeek Models & Pricing",
       "url": "https://api-docs.deepseek.com/quick_start/pricing",
       "note": "Overseas USD API prices per 1M tokens.",
-      "fetchedAt": "2026-12-08T05:40:09.842Z",
+      "fetchedAt": "2026-12-10T10:25:53.438Z",
       "fetchStatus": "ok",
       "fetchError": null,
       "httpStatus": 200,
@@ -165,38 +162,31 @@
       "label": "Xiaomi MiMo API pricing",
       "url": "https://platform.xiaomimimo.com/docs/en-US/price/pay-as-you-go",
       "note": "Overseas USD API prices per 1M tokens.",
-      "fetchedAt": "2026-12-08T05:40:09.842Z",
+      "fetchedAt": "2026-12-10T10:25:53.438Z",
       "fetchStatus": "parse-error",
       "fetchError": "no supported pricing rows found",
       "httpStatus": 200,
-      "contentLength": 9327,
+      "contentLength": 9319,
       "assets": []
     },
     {
       "provider": "Zhipu GLM",
       "label": "Z.ai / BigModel pricing",
-      "url": "https://open.bigmodel.cn/pricing",
-      "note": "Official BigModel pricing page. RMB prices are converted to USD for internal cost math.",
-      "fetchedAt": "2026-12-08T05:40:09.842Z",
+      "url": "https://docs.bigmodel.cn/cn/guide/start/pricing.md",
+      "note": "Official BigModel API pricing doc. RMB prices are converted to USD for internal cost math; the limited-time free cache storage is not applied.",
+      "fetchedAt": "2026-12-10T10:25:53.438Z",
       "fetchStatus": "ok",
       "fetchError": null,
       "httpStatus": 200,
-      "contentLength": 5520,
-      "assets": [
-        {
-          "url": "https://static.bigmodel.cn/wd-paas-front/js/app.fa6e02ea.js",
-          "fetchStatus": "ok",
-          "httpStatus": 200,
-          "contentLength": 1090117
-        }
-      ]
+      "contentLength": 11569,
+      "assets": []
     },
     {
       "provider": "DoubaoSeed",
       "label": "Volcengine Ark pricing",
       "url": "https://www.volcengine.com/pricing?product=ark_bd&tab=1",
       "note": "Official Ark pricing page. RMB prices are converted to USD for internal cost math.",
-      "fetchedAt": "2026-12-08T05:40:09.842Z",
+      "fetchedAt": "2026-12-10T10:25:53.438Z",
       "fetchStatus": "ok",
       "fetchError": null,
       "httpStatus": 200,
@@ -215,12 +205,9 @@
       "label": "Gemini API pricing",
       "url": "https://ai.google.dev/gemini-api/docs/pricing",
       "note": "Gemini API USD prices per 1M tokens; Pro has separate short-context and long-context rates.",
-      "fetchedAt": "2026-12-08T05:40:09.842Z",
-      "fetchStatus": "parse-error",
-      "fetchError": "no supported pricing rows found",
-      "httpStatus": 200,
-      "contentLength": 153184,
-      "assets": []
+      "fetchedAt": "2026-12-10T10:25:53.438Z",
+      "fetchStatus": "error",
+      "fetchError": "fetch failed"
     },
     {
       "provider": "Kimi",
@@ -230,11 +217,11 @@
         "https://platform.kimi.com/docs/pricing/chat.md"
       ],
       "note": "Official Kimi API RMB prices converted to USD for internal cost math.",
-      "fetchedAt": "2026-12-08T05:40:09.842Z",
+      "fetchedAt": "2026-12-10T10:25:53.438Z",
       "fetchStatus": "ok",
       "fetchError": null,
       "httpStatus": 200,
-      "contentLength": 144437,
+      "contentLength": 249361,
       "assets": [
         {
           "url": "https://platform.kimi.com/docs/pricing/chat.md",
@@ -249,11 +236,11 @@
       "label": "Alibaba Cloud Model Studio pricing",
       "url": "https://help.aliyun.com/zh/model-studio/billing-for-model-studio",
       "note": "Official Alibaba Cloud Model Studio RMB prices converted to USD for internal cost math; short-context public rates are used by default.",
-      "fetchedAt": "2026-12-08T05:40:09.842Z",
+      "fetchedAt": "2026-12-10T10:25:53.438Z",
       "fetchStatus": "ok",
       "fetchError": null,
       "httpStatus": 200,
-      "contentLength": 1670398,
+      "contentLength": 1685052,
       "assets": []
     },
     {
@@ -261,11 +248,11 @@
       "label": "Tencent TokenHub model pricing",
       "url": "https://cloud.tencent.com/document/product/1823/130055",
       "note": "Tencent TokenHub RMB prices are converted to USD for internal cost math.",
-      "fetchedAt": "2026-12-08T05:40:09.842Z",
+      "fetchedAt": "2026-12-10T10:25:53.438Z",
       "fetchStatus": "ok",
       "fetchError": null,
       "httpStatus": 200,
-      "contentLength": 4493838,
+      "contentLength": 4606747,
       "assets": []
     },
     {
@@ -276,20 +263,30 @@
         "https://platform.stepfun.com/docs/zh/guides/pricing/details.md"
       ],
       "note": "Official StepFun Open Platform RMB prices converted to USD for internal cost math.",
-      "fetchedAt": "2026-12-08T05:40:09.842Z",
-      "fetchStatus": "error",
-      "fetchError": "fetch failed"
+      "fetchedAt": "2026-12-10T10:25:53.438Z",
+      "fetchStatus": "ok",
+      "fetchError": null,
+      "httpStatus": 200,
+      "contentLength": 160039,
+      "assets": [
+        {
+          "url": "https://platform.stepfun.com/docs/zh/guides/pricing/details.md",
+          "fetchStatus": "ok",
+          "httpStatus": 200,
+          "contentLength": 5798
+        }
+      ]
     },
     {
       "provider": "MiniMax",
       "label": "MiniMax API pricing",
       "url": "https://platform.minimaxi.com/document/price",
       "note": "Official MiniMax API RMB prices converted to USD for internal cost math; standard service tier is used.",
-      "fetchedAt": "2026-12-08T05:40:09.842Z",
+      "fetchedAt": "2026-12-10T10:25:53.438Z",
       "fetchStatus": "ok",
       "fetchError": null,
       "httpStatus": 200,
-      "contentLength": 313054,
+      "contentLength": 313766,
       "assets": []
     }
   ],
@@ -803,7 +800,7 @@
         }
       ],
       "sourceProvider": "xai",
-      "pricingFetchStatus": "official-page",
+      "pricingFetchStatus": "cached-official-page",
       "note": "xAI Grok 4.5 public model page lists input and output rates; cached-input rate verified against the official models page."
     },
     {
@@ -839,7 +836,7 @@
         }
       ],
       "sourceProvider": "xai",
-      "pricingFetchStatus": "official-page",
+      "pricingFetchStatus": "cached-official-page",
       "note": "xAI Grok 4.6 public model page rate; cached input is input × 0.25."
     },
     {
@@ -945,7 +942,7 @@
       "officialRatesPerMTok": null,
       "rateSchedule": null,
       "sourceProvider": "xai",
-      "pricingFetchStatus": "official-page",
+      "pricingFetchStatus": "cached-official-page",
       "note": "xAI Grok Build public model page rate; cached input is input × 0.1."
     },
     {
@@ -1462,11 +1459,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.3143852353914538,
-        "cachedInput": 0.3143852353914538,
-        "cacheWrite5m": 0.3143852353914538,
-        "cacheWrite1h": 0.3143852353914538,
-        "output": 1.2575409415658152
+        "input": 0.3141102826244662,
+        "cachedInput": 0.3141102826244662,
+        "cacheWrite5m": 0.3141102826244662,
+        "cacheWrite1h": 0.3141102826244662,
+        "output": 1.2564411304978649
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -1478,7 +1475,7 @@
           "cacheWrite5m": 2.1,
           "cacheWrite1h": 2.1
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -1627,11 +1624,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.14970725494831133,
-        "cachedInput": 0.03742681373707783,
-        "cacheWrite5m": 0.14970725494831133,
-        "cacheWrite1h": 0.14970725494831133,
-        "output": 0.5988290197932453
+        "input": 0.14957632505926963,
+        "cachedInput": 0.03739408126481741,
+        "cacheWrite5m": 0.14957632505926963,
+        "cacheWrite1h": 0.14957632505926963,
+        "output": 0.5983053002370785
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -1643,7 +1640,7 @@
           "cacheWrite5m": 1,
           "cacheWrite1h": 1
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -1664,11 +1661,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.898243529689868,
-        "cachedInput": 0.044912176484493395,
-        "cacheWrite5m": 0.898243529689868,
-        "cacheWrite1h": 0.898243529689868,
-        "output": 2.694730589069604
+        "input": 0.8974579503556177,
+        "cachedInput": 0.04487289751778088,
+        "cacheWrite5m": 0.8974579503556177,
+        "cacheWrite1h": 0.8974579503556177,
+        "output": 2.692373851066853
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -1680,7 +1677,7 @@
           "cacheWrite5m": 6,
           "cacheWrite1h": 6
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -1700,11 +1697,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.898243529689868,
-        "cachedInput": 0.044912176484493395,
-        "cacheWrite5m": 0.898243529689868,
-        "cacheWrite1h": 0.898243529689868,
-        "output": 2.694730589069604
+        "input": 0.8974579503556177,
+        "cachedInput": 0.04487289751778088,
+        "cacheWrite5m": 0.8974579503556177,
+        "cacheWrite1h": 0.8974579503556177,
+        "output": 2.692373851066853
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -1716,7 +1713,7 @@
           "cacheWrite5m": 6,
           "cacheWrite1h": 6
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -1736,11 +1733,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.07485362747415567,
-        "cachedInput": 0.0029941450989662264,
-        "cacheWrite5m": 0.07485362747415567,
-        "cacheWrite1h": 0.07485362747415567,
-        "output": 0.29941450989662266
+        "input": 0.07478816252963481,
+        "cachedInput": 0.0029915265011853922,
+        "cacheWrite5m": 0.07478816252963481,
+        "cacheWrite1h": 0.07478816252963481,
+        "output": 0.29915265011853925
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -1752,7 +1749,7 @@
           "cacheWrite5m": 0.5,
           "cacheWrite1h": 0.5
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -1769,11 +1766,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 1.1976580395864906,
-        "cachedInput": 0.29941450989662266,
-        "cacheWrite5m": 1.1976580395864906,
-        "cacheWrite1h": 1.1976580395864906,
-        "output": 4.191803138552717
+        "input": 1.196610600474157,
+        "cachedInput": 0.29915265011853925,
+        "cacheWrite5m": 1.196610600474157,
+        "cacheWrite1h": 1.196610600474157,
+        "output": 4.188137101659549
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -1785,12 +1782,12 @@
           "cacheWrite5m": 8,
           "cacheWrite1h": 8
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
       "sourceProvider": "Zhipu GLM",
-      "pricingFetchStatus": "baseline-carried",
+      "pricingFetchStatus": "official-page",
       "note": "Official BigModel RMB rate converted to USD at the last verified refresh rate."
     },
     {
@@ -1802,11 +1799,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.11976580395864907,
-        "cachedInput": 0.034432668638111605,
-        "cacheWrite5m": 0.11976580395864907,
-        "cacheWrite1h": 0.11976580395864907,
-        "output": 0.4191803138552717
+        "input": 0.1196610600474157,
+        "cachedInput": 0.034402554763632014,
+        "cacheWrite5m": 0.1196610600474157,
+        "cacheWrite1h": 0.1196610600474157,
+        "output": 0.4188137101659549
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -1818,7 +1815,7 @@
           "cacheWrite5m": 0.8,
           "cacheWrite1h": 0.8
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": [
@@ -1844,7 +1841,7 @@
         }
       ],
       "sourceProvider": "Zhipu GLM",
-      "pricingFetchStatus": "baseline-carried",
+      "pricingFetchStatus": "official-page",
       "note": "Official BigModel RMB rate; the limited-time promo rate (0.4/1.4/0.115 CNY) applied through 2026-09-17."
     },
     {
@@ -1856,11 +1853,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.29941450989662266,
-        "cachedInput": 0.08533313532053745,
-        "cacheWrite5m": 0.29941450989662266,
-        "cacheWrite1h": 0.29941450989662266,
-        "output": 1.0479507846381793
+        "input": 0.29915265011853925,
+        "cachedInput": 0.08525850528378368,
+        "cacheWrite5m": 0.29915265011853925,
+        "cacheWrite1h": 0.29915265011853925,
+        "output": 1.0470342754148874
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -1872,12 +1869,12 @@
           "cacheWrite5m": 2,
           "cacheWrite1h": 2
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
       "sourceProvider": "Zhipu GLM",
-      "pricingFetchStatus": "baseline-carried",
+      "pricingFetchStatus": "official-page",
       "note": "Official BigModel RMB rate converted to USD at the last verified refresh rate."
     },
     {
@@ -1886,29 +1883,14 @@
       "aliases": [
         "glm-5-4"
       ],
-      "priced": false,
-      "unavailableReason": "GLM-5.4 is listed in the Zhipu trial center without a published API rate; do not infer a price until BigModel publishes official rates.",
-      "ratesPerMTok": null,
-      "officialRatesPerMTok": null,
-      "rateSchedule": null,
-      "sourceProvider": "Zhipu GLM",
-      "pricingFetchStatus": "fallback-table",
-      "note": "Recognized from the BigModel trial center default model list; costs remain uncalculated until the official rate appears in the pricing page asset."
-    },
-    {
-      "provider": "Zhipu GLM",
-      "model": "glm-5.2",
-      "aliases": [
-        "glm-5-2"
-      ],
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 1.1976580395864906,
-        "cachedInput": 0.29941450989662266,
-        "cacheWrite5m": 1.1976580395864906,
-        "cacheWrite1h": 1.1976580395864906,
-        "output": 4.191803138552717
+        "input": 1.196610600474157,
+        "cachedInput": 0.29915265011853925,
+        "cacheWrite5m": 1.196610600474157,
+        "cacheWrite1h": 1.196610600474157,
+        "output": 4.188137101659549
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -1920,12 +1902,45 @@
           "cacheWrite5m": 8,
           "cacheWrite1h": 8
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
       "sourceProvider": "Zhipu GLM",
-      "pricingFetchStatus": "baseline-carried",
+      "pricingFetchStatus": "official-page",
+      "note": "Official BigModel RMB rate converted to USD at the last verified refresh rate."
+    },
+    {
+      "provider": "Zhipu GLM",
+      "model": "glm-5.2",
+      "aliases": [
+        "glm-5-2"
+      ],
+      "priced": true,
+      "unavailableReason": null,
+      "ratesPerMTok": {
+        "input": 1.196610600474157,
+        "cachedInput": 0.29915265011853925,
+        "cacheWrite5m": 1.196610600474157,
+        "cacheWrite1h": 1.196610600474157,
+        "output": 4.188137101659549
+      },
+      "officialRatesPerMTok": {
+        "currency": "CNY",
+        "unit": "1M tokens",
+        "ratesPerMTok": {
+          "input": 8,
+          "output": 28,
+          "cachedInput": 2,
+          "cacheWrite5m": 8,
+          "cacheWrite1h": 8
+        },
+        "exchangeRate": 6.68555,
+        "sourceUnit": "元 / 1M tokens"
+      },
+      "rateSchedule": null,
+      "sourceProvider": "Zhipu GLM",
+      "pricingFetchStatus": "official-page",
       "note": "Official BigModel RMB rate converted to USD at the last verified refresh rate."
     },
     {
@@ -1937,11 +1952,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.898243529689868,
-        "cachedInput": 0.19461943143280472,
-        "cacheWrite5m": 0.898243529689868,
-        "cacheWrite1h": 0.898243529689868,
-        "output": 3.592974118759472
+        "input": 0.8974579503556177,
+        "cachedInput": 0.1944492225770505,
+        "cacheWrite5m": 0.8974579503556177,
+        "cacheWrite1h": 0.8974579503556177,
+        "output": 3.589831801422471
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -1953,12 +1968,12 @@
           "cacheWrite5m": 6,
           "cacheWrite1h": 6
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
       "sourceProvider": "Zhipu GLM",
-      "pricingFetchStatus": "baseline-carried",
+      "pricingFetchStatus": "official-page",
       "note": "Official BigModel RMB short-context rate converted to USD at the last verified refresh rate."
     },
     {
@@ -1970,11 +1985,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.11976580395864907,
-        "cachedInput": 0.02395316079172981,
-        "cacheWrite5m": 0.11976580395864907,
-        "cacheWrite1h": 0.11976580395864907,
-        "output": 0.29941450989662266
+        "input": 0.1196610600474157,
+        "cachedInput": 0.023932212009483138,
+        "cacheWrite5m": 0.1196610600474157,
+        "cacheWrite1h": 0.1196610600474157,
+        "output": 0.29915265011853925
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -1986,12 +2001,12 @@
           "cacheWrite5m": 0.8,
           "cacheWrite1h": 0.8
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
       "sourceProvider": "Zhipu GLM",
-      "pricingFetchStatus": "baseline-carried",
+      "pricingFetchStatus": "official-page",
       "note": "Official BigModel pricing page. RMB prices are converted to USD for internal cost math."
     },
     {
@@ -2003,11 +2018,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.29941450989662266,
-        "cachedInput": 0.05988290197932453,
-        "cacheWrite5m": 0.29941450989662266,
-        "cacheWrite1h": 0.29941450989662266,
-        "output": 1.1976580395864906
+        "input": 0.29915265011853925,
+        "cachedInput": 0.05983053002370785,
+        "cacheWrite5m": 0.29915265011853925,
+        "cacheWrite1h": 0.29915265011853925,
+        "output": 1.196610600474157
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -2019,12 +2034,12 @@
           "cacheWrite5m": 2,
           "cacheWrite1h": 2
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
       "sourceProvider": "Zhipu GLM",
-      "pricingFetchStatus": "baseline-carried",
+      "pricingFetchStatus": "official-page",
       "note": "Official BigModel pricing page. RMB prices are converted to USD for internal cost math."
     },
     {
@@ -2036,11 +2051,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.5988290197932453,
-        "cachedInput": 0.14970725494831133,
-        "cacheWrite5m": 0.5988290197932453,
-        "cacheWrite1h": 0.5988290197932453,
-        "output": 2.694730589069604
+        "input": 0.5983053002370785,
+        "cachedInput": 0.14957632505926963,
+        "cacheWrite5m": 0.5983053002370785,
+        "cacheWrite1h": 0.5983053002370785,
+        "output": 2.692373851066853
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -2052,12 +2067,12 @@
           "cacheWrite5m": 4,
           "cacheWrite1h": 4
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
       "sourceProvider": "Zhipu GLM",
-      "pricingFetchStatus": "baseline-carried",
+      "pricingFetchStatus": "official-page",
       "note": "Official BigModel pricing page. RMB prices are converted to USD for internal cost math."
     },
     {
@@ -2069,11 +2084,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.7485362747415566,
-        "cachedInput": 0.17964870593797358,
-        "cacheWrite5m": 0.7485362747415566,
-        "cacheWrite1h": 0.7485362747415566,
-        "output": 3.293559608862849
+        "input": 0.747881625296348,
+        "cachedInput": 0.17949159007112353,
+        "cacheWrite5m": 0.747881625296348,
+        "cacheWrite1h": 0.747881625296348,
+        "output": 3.2906791513039315
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -2085,12 +2100,12 @@
           "cacheWrite5m": 5,
           "cacheWrite1h": 5
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
       "sourceProvider": "Zhipu GLM",
-      "pricingFetchStatus": "baseline-carried",
+      "pricingFetchStatus": "official-page",
       "note": "Official BigModel pricing page. RMB prices are converted to USD for internal cost math."
     },
     {
@@ -2103,11 +2118,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.7485362747415566,
-        "cachedInput": 0.17964870593797358,
-        "cacheWrite5m": 0.7485362747415566,
-        "cacheWrite1h": 0.7485362747415566,
-        "output": 3.293559608862849
+        "input": 0.747881625296348,
+        "cachedInput": 0.17949159007112353,
+        "cacheWrite5m": 0.747881625296348,
+        "cacheWrite1h": 0.747881625296348,
+        "output": 3.2906791513039315
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -2119,12 +2134,12 @@
           "cacheWrite5m": 5,
           "cacheWrite1h": 5
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
       "sourceProvider": "Zhipu GLM",
-      "pricingFetchStatus": "baseline-carried",
+      "pricingFetchStatus": "official-page",
       "note": "Official BigModel pricing page. RMB prices are converted to USD for internal cost math."
     },
     {
@@ -2136,11 +2151,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.14970725494831133,
-        "cachedInput": 0.029941450989662267,
-        "cacheWrite5m": 0.14970725494831133,
-        "cacheWrite1h": 0.14970725494831133,
-        "output": 0.449121764844934
+        "input": 0.14957632505926963,
+        "cachedInput": 0.029915265011853924,
+        "cacheWrite5m": 0.14957632505926963,
+        "cacheWrite1h": 0.14957632505926963,
+        "output": 0.44872897517780885
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -2152,12 +2167,12 @@
           "cacheWrite5m": 1,
           "cacheWrite1h": 1
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
       "sourceProvider": "Zhipu GLM",
-      "pricingFetchStatus": "baseline-carried",
+      "pricingFetchStatus": "official-page",
       "note": "Official BigModel pricing page rate for input length [0, 32K]. RMB prices are converted to USD for internal cost math."
     },
     {
@@ -2169,11 +2184,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.022456088242246697,
-        "cachedInput": 0.00449121764844934,
-        "cacheWrite5m": 0.022456088242246697,
-        "cacheWrite1h": 0.022456088242246697,
-        "output": 0.224560882422467
+        "input": 0.02243644875889044,
+        "cachedInput": 0.004487289751778088,
+        "cacheWrite5m": 0.02243644875889044,
+        "cacheWrite1h": 0.02243644875889044,
+        "output": 0.22436448758890443
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -2185,12 +2200,12 @@
           "cacheWrite5m": 0.15,
           "cacheWrite1h": 0.15
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
       "sourceProvider": "Zhipu GLM",
-      "pricingFetchStatus": "baseline-carried",
+      "pricingFetchStatus": "official-page",
       "note": "Official BigModel pricing page rate for input length [0, 32K]. RMB prices are converted to USD for internal cost math."
     },
     {
@@ -2218,12 +2233,12 @@
           "cacheWrite5m": 0,
           "cacheWrite1h": 0
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
       "sourceProvider": "Zhipu GLM",
-      "pricingFetchStatus": "baseline-carried",
+      "pricingFetchStatus": "official-page",
       "note": "Official BigModel pricing page lists this model as free. RMB prices are converted to USD for internal cost math."
     },
     {
@@ -2235,11 +2250,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.29941450989662266,
-        "cachedInput": 0.05988290197932453,
-        "cacheWrite5m": 0.29941450989662266,
-        "cacheWrite1h": 0.29941450989662266,
-        "output": 0.898243529689868
+        "input": 0.29915265011853925,
+        "cachedInput": 0.05983053002370785,
+        "cacheWrite5m": 0.29915265011853925,
+        "cacheWrite1h": 0.29915265011853925,
+        "output": 0.8974579503556177
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -2251,12 +2266,12 @@
           "cacheWrite5m": 2,
           "cacheWrite1h": 2
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
       "sourceProvider": "Zhipu GLM",
-      "pricingFetchStatus": "baseline-carried",
+      "pricingFetchStatus": "official-page",
       "note": "Official BigModel pricing page rate for input length [0, 32K]. RMB prices are converted to USD for internal cost math."
     },
     {
@@ -2269,11 +2284,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.898243529689868,
-        "cachedInput": 0.17964870593797358,
+        "input": 0.8974579503556177,
+        "cachedInput": 0.17949159007112353,
         "cacheWrite5m": 0,
         "cacheWrite1h": 0,
-        "output": 4.491217648449339
+        "output": 4.487289751778088
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -2285,7 +2300,7 @@
           "cacheWrite5m": 0,
           "cacheWrite1h": 0
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -2303,11 +2318,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.898243529689868,
-        "cachedInput": 0.17964870593797358,
+        "input": 0.8974579503556177,
+        "cachedInput": 0.17949159007112353,
         "cacheWrite5m": 0,
         "cacheWrite1h": 0,
-        "output": 4.491217648449339
+        "output": 4.487289751778088
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -2319,7 +2334,7 @@
           "cacheWrite5m": 0,
           "cacheWrite1h": 0
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -2337,11 +2352,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.449121764844934,
-        "cachedInput": 0.08982435296898679,
+        "input": 0.44872897517780885,
+        "cachedInput": 0.08974579503556177,
         "cacheWrite5m": 0,
         "cacheWrite1h": 0,
-        "output": 2.2456088242246697
+        "output": 2.243644875889044
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -2353,7 +2368,7 @@
           "cacheWrite5m": 0,
           "cacheWrite1h": 0
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -2371,9 +2386,9 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.11976580395864907,
-        "output": 0.40420958836044063,
-        "cachedInput": 0.02395316079172981,
+        "input": 0.1196610600474157,
+        "output": 0.403856077660028,
+        "cachedInput": 0.023932212009483138,
         "cacheWrite5m": 0,
         "cacheWrite1h": 0
       },
@@ -2387,7 +2402,7 @@
           "cacheWrite5m": 0,
           "cacheWrite1h": 0
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -2409,9 +2424,9 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.449121764844934,
-        "output": 2.2456088242246697,
-        "cachedInput": 0.08982435296898679,
+        "input": 0.44872897517780885,
+        "output": 2.243644875889044,
+        "cachedInput": 0.08974579503556177,
         "cacheWrite5m": 0,
         "cacheWrite1h": 0
       },
@@ -2425,7 +2440,7 @@
           "cacheWrite5m": 0,
           "cacheWrite1h": 0
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -2443,11 +2458,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.08982435296898679,
-        "cachedInput": 0.01796487059379736,
+        "input": 0.08974579503556177,
+        "cachedInput": 0.017949159007112355,
         "cacheWrite5m": 0,
         "cacheWrite1h": 0,
-        "output": 0.5389461178139208
+        "output": 0.5384747702133706
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -2459,7 +2474,7 @@
           "cacheWrite5m": 0,
           "cacheWrite1h": 0
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -2477,11 +2492,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.47906321583459627,
-        "cachedInput": 0.09581264316691925,
+        "input": 0.4786442401896628,
+        "cachedInput": 0.09572884803793255,
         "cacheWrite5m": 0,
         "cacheWrite1h": 0,
-        "output": 2.3953160791729813
+        "output": 2.393221200948314
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -2493,7 +2508,7 @@
           "cacheWrite5m": 0,
           "cacheWrite1h": 0
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -2511,11 +2526,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.47906321583459627,
-        "cachedInput": 0.09581264316691925,
+        "input": 0.4786442401896628,
+        "cachedInput": 0.09572884803793255,
         "cacheWrite5m": 0,
         "cacheWrite1h": 0,
-        "output": 2.3953160791729813
+        "output": 2.393221200948314
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -2527,7 +2542,7 @@
           "cacheWrite5m": 0,
           "cacheWrite1h": 0
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -2545,11 +2560,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.029941450989662267,
-        "cachedInput": 0.005988290197932453,
+        "input": 0.029915265011853924,
+        "cachedInput": 0.0059830530023707845,
         "cacheWrite5m": 0,
         "cacheWrite1h": 0,
-        "output": 0.29941450989662266
+        "output": 0.29915265011853925
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -2561,7 +2576,7 @@
           "cacheWrite5m": 0,
           "cacheWrite1h": 0
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -2638,11 +2653,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 10.479507846381793,
-        "output": 10.479507846381793,
-        "cachedInput": 10.479507846381793,
-        "cacheWrite5m": 10.479507846381793,
-        "cacheWrite1h": 10.479507846381793
+        "input": 10.470342754148874,
+        "output": 10.470342754148874,
+        "cachedInput": 10.470342754148874,
+        "cacheWrite5m": 10.470342754148874,
+        "cacheWrite1h": 10.470342754148874
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -2654,7 +2669,7 @@
           "cacheWrite5m": 70,
           "cacheWrite1h": 70
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -2671,11 +2686,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 6.886533727622321,
-        "output": 6.886533727622321,
-        "cachedInput": 6.886533727622321,
-        "cacheWrite5m": 6.886533727622321,
-        "cacheWrite1h": 6.886533727622321
+        "input": 6.880510952726403,
+        "output": 6.880510952726403,
+        "cachedInput": 6.880510952726403,
+        "cacheWrite5m": 6.880510952726403,
+        "cacheWrite1h": 6.880510952726403
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -2687,7 +2702,7 @@
           "cacheWrite5m": 46,
           "cacheWrite1h": 46
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -3189,11 +3204,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 2.9941450989662264,
-        "cachedInput": 0.29941450989662266,
-        "cacheWrite5m": 2.9941450989662264,
-        "cacheWrite1h": 5.988290197932453,
-        "output": 14.970725494831132
+        "input": 2.991526501185392,
+        "cachedInput": 0.29915265011853925,
+        "cacheWrite5m": 2.991526501185392,
+        "cacheWrite1h": 5.983053002370784,
+        "output": 14.957632505926961
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -3205,7 +3220,7 @@
           "cacheWrite1h": 40,
           "output": 100
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -3222,11 +3237,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.9730971571640236,
-        "output": 4.042095883604405,
-        "cachedInput": 0.19461943143280472,
-        "cacheWrite5m": 0.9730971571640236,
-        "cacheWrite1h": 0.9730971571640236
+        "input": 0.9722461128852525,
+        "output": 4.03856077660028,
+        "cachedInput": 0.1944492225770505,
+        "cacheWrite5m": 0.9722461128852525,
+        "cacheWrite1h": 0.9722461128852525
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -3238,7 +3253,7 @@
           "cacheWrite1h": 6.5,
           "output": 27
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -3255,11 +3270,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 1.9461943143280471,
-        "output": 8.08419176720881,
-        "cachedInput": 0.38923886286560944,
-        "cacheWrite5m": 1.9461943143280471,
-        "cacheWrite1h": 1.9461943143280471
+        "input": 1.944492225770505,
+        "output": 8.07712155320056,
+        "cachedInput": 0.388898445154101,
+        "cacheWrite5m": 1.944492225770505,
+        "cacheWrite1h": 1.944492225770505
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -3271,7 +3286,7 @@
           "cacheWrite1h": 13,
           "output": 54
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -3288,11 +3303,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.9730971571640236,
-        "output": 4.042095883604405,
-        "cachedInput": 0.16467798044314247,
-        "cacheWrite5m": 0.9730971571640236,
-        "cacheWrite1h": 0.9730971571640236
+        "input": 0.9722461128852525,
+        "output": 4.03856077660028,
+        "cachedInput": 0.1645339575651966,
+        "cacheWrite5m": 0.9722461128852525,
+        "cacheWrite1h": 0.9722461128852525
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -3304,7 +3319,7 @@
           "cacheWrite1h": 6.5,
           "output": 27
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -3321,11 +3336,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.5988290197932453,
-        "output": 3.143852353914538,
-        "cachedInput": 0.10479507846381793,
-        "cacheWrite5m": 0.5988290197932453,
-        "cacheWrite1h": 0.5988290197932453
+        "input": 0.5983053002370785,
+        "output": 3.141102826244662,
+        "cachedInput": 0.10470342754148873,
+        "cacheWrite5m": 0.5983053002370785,
+        "cacheWrite1h": 0.5983053002370785
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -3337,7 +3352,7 @@
           "cacheWrite1h": 4,
           "output": 21
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -3369,11 +3384,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 1.9461943143280471,
-        "cachedInput": 0.19461943143280472,
-        "cacheWrite5m": 1.9461943143280471,
-        "cacheWrite1h": 3.8923886286560943,
-        "output": 10.18009333648517
+        "input": 1.944492225770505,
+        "cachedInput": 0.1944492225770505,
+        "cacheWrite5m": 1.944492225770505,
+        "cacheWrite1h": 3.88898445154101,
+        "output": 10.171190104030334
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -3385,7 +3400,7 @@
           "cacheWrite1h": 26,
           "output": 68
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -3402,11 +3417,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 3.8923886286560943,
-        "cachedInput": 0.19461943143280472,
-        "cacheWrite5m": 3.8923886286560943,
-        "cacheWrite1h": 7.7847772573121885,
-        "output": 20.36018667297034
+        "input": 3.88898445154101,
+        "cachedInput": 0.1944492225770505,
+        "cacheWrite5m": 3.88898445154101,
+        "cacheWrite1h": 7.77796890308202,
+        "output": 20.342380208060668
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -3418,7 +3433,7 @@
           "cacheWrite1h": 52,
           "output": 136
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -3436,11 +3451,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 1.796487059379736,
-        "cachedInput": 1.796487059379736,
-        "cacheWrite5m": 1.796487059379736,
-        "cacheWrite1h": 1.796487059379736,
-        "output": 5.389461178139208
+        "input": 1.7949159007112354,
+        "cachedInput": 1.7949159007112354,
+        "cacheWrite5m": 1.7949159007112354,
+        "cacheWrite1h": 1.7949159007112354,
+        "output": 5.384747702133706
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -3452,7 +3467,7 @@
           "cacheWrite5m": 12,
           "cacheWrite1h": 12
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -3469,11 +3484,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.11976580395864907,
-        "cachedInput": 0.11976580395864907,
-        "cacheWrite5m": 0.11976580395864907,
-        "cacheWrite1h": 0.11976580395864907,
-        "output": 0.40420958836044063
+        "input": 0.1196610600474157,
+        "cachedInput": 0.1196610600474157,
+        "cacheWrite5m": 0.1196610600474157,
+        "cacheWrite1h": 0.1196610600474157,
+        "output": 0.403856077660028
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -3485,7 +3500,7 @@
           "cacheWrite5m": 0.8,
           "cacheWrite1h": 0.8
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -3502,11 +3517,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.29941450989662266,
-        "cachedInput": 0.29941450989662266,
-        "cacheWrite5m": 0.29941450989662266,
-        "cacheWrite1h": 0.29941450989662266,
-        "output": 1.1976580395864906
+        "input": 0.29915265011853925,
+        "cachedInput": 0.29915265011853925,
+        "cacheWrite5m": 0.29915265011853925,
+        "cacheWrite1h": 0.29915265011853925,
+        "output": 1.196610600474157
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -3518,7 +3533,7 @@
           "cacheWrite5m": 2,
           "cacheWrite1h": 2
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -3535,11 +3550,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 1.796487059379736,
-        "cachedInput": 1.796487059379736,
-        "cacheWrite5m": 1.796487059379736,
-        "cacheWrite1h": 1.796487059379736,
-        "output": 5.389461178139208
+        "input": 1.7949159007112354,
+        "cachedInput": 1.7949159007112354,
+        "cacheWrite5m": 1.7949159007112354,
+        "cacheWrite1h": 1.7949159007112354,
+        "output": 5.384747702133706
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -3551,7 +3566,7 @@
           "cacheWrite5m": 12,
           "cacheWrite1h": 12
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -3568,11 +3583,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.17964870593797358,
-        "cachedInput": 0.17964870593797358,
-        "cacheWrite5m": 0.17964870593797358,
-        "cacheWrite1h": 0.17964870593797358,
-        "output": 1.0778922356278415
+        "input": 0.17949159007112353,
+        "cachedInput": 0.17949159007112353,
+        "cacheWrite5m": 0.17949159007112353,
+        "cacheWrite1h": 0.17949159007112353,
+        "output": 1.0769495404267413
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -3584,7 +3599,7 @@
           "cacheWrite5m": 1.2,
           "cacheWrite1h": 1.2
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -3602,11 +3617,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.5988290197932453,
-        "output": 2.3953160791729813,
-        "cachedInput": 0.5988290197932453,
-        "cacheWrite5m": 0.5988290197932453,
-        "cacheWrite1h": 0.5988290197932453
+        "input": 0.5983053002370785,
+        "output": 2.393221200948314,
+        "cachedInput": 0.5983053002370785,
+        "cacheWrite5m": 0.5983053002370785,
+        "cacheWrite1h": 0.5983053002370785
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -3618,7 +3633,7 @@
           "cacheWrite5m": 4,
           "cacheWrite1h": 4
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -3635,11 +3650,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.14970725494831133,
-        "cachedInput": 0.14970725494831133,
-        "cacheWrite5m": 0.14970725494831133,
-        "cacheWrite1h": 0.14970725494831133,
-        "output": 0.5988290197932453
+        "input": 0.14957632505926963,
+        "cachedInput": 0.14957632505926963,
+        "cacheWrite5m": 0.14957632505926963,
+        "cacheWrite1h": 0.14957632505926963,
+        "output": 0.5983053002370785
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -3651,7 +3666,7 @@
           "cacheWrite5m": 1,
           "cacheWrite1h": 1
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -3668,11 +3683,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.5239753923190896,
-        "output": 1.0479507846381793,
-        "cachedInput": 0.5239753923190896,
-        "cacheWrite5m": 0.5239753923190896,
-        "cacheWrite1h": 0.5239753923190896
+        "input": 0.5235171377074437,
+        "output": 1.0470342754148874,
+        "cachedInput": 0.5235171377074437,
+        "cacheWrite5m": 0.5235171377074437,
+        "cacheWrite1h": 0.5235171377074437
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -3684,7 +3699,7 @@
           "cacheWrite5m": 3.5,
           "cacheWrite1h": 3.5
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -3701,11 +3716,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.29941450989662266,
-        "output": 0.898243529689868,
-        "cachedInput": 0.29941450989662266,
-        "cacheWrite5m": 0.29941450989662266,
-        "cacheWrite1h": 0.29941450989662266
+        "input": 0.29915265011853925,
+        "output": 0.8974579503556177,
+        "cachedInput": 0.29915265011853925,
+        "cacheWrite5m": 0.29915265011853925,
+        "cacheWrite1h": 0.29915265011853925
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -3717,7 +3732,7 @@
           "cacheWrite5m": 2,
           "cacheWrite1h": 2
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -3756,11 +3771,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 1.0479507846381793,
-        "output": 2.9941450989662264,
-        "cachedInput": 0.052397539231908964,
-        "cacheWrite5m": 1.0479507846381793,
-        "cacheWrite1h": 1.0479507846381793
+        "input": 1.0470342754148874,
+        "output": 2.991526501185392,
+        "cachedInput": 0.052351713770744365,
+        "cacheWrite5m": 1.0470342754148874,
+        "cacheWrite1h": 1.0470342754148874
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -3772,7 +3787,7 @@
           "cacheWrite5m": 7,
           "cacheWrite1h": 7
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,
@@ -3789,11 +3804,11 @@
       "priced": true,
       "unavailableReason": null,
       "ratesPerMTok": {
-        "input": 0.14970725494831133,
-        "cachedInput": 0.014970725494831133,
-        "cacheWrite5m": 0.14970725494831133,
-        "cacheWrite1h": 0.14970725494831133,
-        "output": 0.5988290197932453
+        "input": 0.14957632505926963,
+        "cachedInput": 0.014957632505926962,
+        "cacheWrite5m": 0.14957632505926963,
+        "cacheWrite1h": 0.14957632505926963,
+        "output": 0.5983053002370785
       },
       "officialRatesPerMTok": {
         "currency": "CNY",
@@ -3805,7 +3820,7 @@
           "cacheWrite5m": 1,
           "cacheWrite1h": 1
         },
-        "exchangeRate": 6.679703,
+        "exchangeRate": 6.68555,
         "sourceUnit": "元 / 1M tokens"
       },
       "rateSchedule": null,

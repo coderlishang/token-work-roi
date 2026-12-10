@@ -810,13 +810,23 @@ test('prices Gemini 4 Argon on the Carbon cutoff schedule and Neon at the flat r
   assert.equal(neon.ratesPerMTok.output, 15);
 });
 
-test('recognizes GLM-5.4 from the trial center without inventing a price', () => {
-  const cost = calculateOfficialCost('glm-5.4', { input: 1_000_000, output: 1_000_000 });
-  assert.equal(cost.priced, false);
+test('prices GLM-5.4 from the official RMB rate', () => {
+  const rate = OFFICIAL_PRICE_TABLE.find(item => item.model === 'glm-5.4');
+  const cost = calculateOfficialCost('glm-5-4', {
+    input: 1_000_000,
+    cacheRead: 1_000_000,
+    output: 1_000_000
+  });
+
+  assert.ok(rate?.officialRatesPerMTok);
+  assert.equal(rate.officialRatesPerMTok.ratesPerMTok.input, 8);
+  assert.equal(rate.officialRatesPerMTok.ratesPerMTok.output, 28);
+  assert.equal(rate.officialRatesPerMTok.ratesPerMTok.cachedInput, 2);
+  assert.equal(cost.priced, true);
   assert.equal(cost.provider, 'Zhipu GLM');
   assert.equal(cost.resolvedModel, 'glm-5.4');
-  assert.equal(cost.totalUSD, 0);
-  assert.equal(calculateOfficialCost('glm-5-4', { input: 1_000_000 }).resolvedModel, 'glm-5.4');
+  const { input, cachedInput, output } = rate.officialRatesPerMTok.ratesPerMTok;
+  assert.ok(Math.abs(cost.totalUSD - (input + cachedInput + output) / rate.officialRatesPerMTok.exchangeRate) < 1e-12);
 });
 
 test('recognizes Seedream 5.5 without inventing token prices', () => {

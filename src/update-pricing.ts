@@ -823,28 +823,43 @@ function parseZaiModels(body, exchangeRate) {
     ['glm-4.7-flashx', 'GLM-4.7-FlashX'],
     ['glm-4.7-flash', 'GLM-4.7-Flash']
   ];
+  const rows = new Map<string, Array<{ input: number; output: number; cachedInput: number | null }>>();
+  // 定价页是 Markdown 表格，多档模型有重复行（按上下文或输出长度分档），先全部收集
+  for (const raw of body.split('\n')) {
+    const line = raw.replace(/^>\s?/, '').trim();
+    if (!line.startsWith('|')) continue;
+    const cells = line.split('|').slice(1, -1).map(cell => cell.trim());
+    if (cells.length < 6 || !/^GLM-/i.test(cells[0])) continue;
+    const input = cnyPriceFromValue(cells[2]);
+    const output = cnyPriceFromValue(cells[3]);
+    if (input == null || output == null) continue;
+    const key = cells[0].toUpperCase();
+    rows.set(key, [...(rows.get(key) || []), { input, output, cachedInput: cnyPriceFromValue(cells[5]) }]);
+  }
   return pairs.map(([model, label]) => {
-    const block = modelBlock(body, label);
+    const candidates = rows.get(label.toUpperCase());
     // 页面暂缺的模型沿用内置现价，避免刷新因条目数校验失败而中断
-    if (!block) return carriedRateModel(model, exchangeRate);
+    if (!candidates?.length) return carriedRateModel(model, exchangeRate);
     const baselineCny = OFFICIAL_PRICE_TABLE.find(row => row.provider === 'Zhipu GLM' && row.model === model)?.officialRatesPerMTok?.ratesPerMTok;
-    const input = lastPriceValue(block, 'inPrice', baselineCny?.input);
-    const output = lastPriceValue(block, 'outPrice', baselineCny?.output);
-    const cachedInput = lastPriceValue(block, 'hit', baselineCny?.cachedInput);
-    if (input == null || output == null) return null;
+    // 档位没有标注，优先取与内置现价一致的一档，对不上取末档（真调价时进 diff 人工核对）
+    const chosen = candidates.find(row => row.input === baselineCny?.input && row.output === baselineCny?.output)
+      || candidates[candidates.length - 1];
+    const input = chosen.input;
+    const output = chosen.output;
+    const cachedInput = chosen.cachedInput ?? input;
     return rateModel('Zhipu GLM', model, cnyToUsdRates({
       input,
       output,
       cachedInput,
       cacheWrite5m: input,
       cacheWrite1h: input
-    }, exchangeRate), 'Zhipu GLM', 'official-page-asset', {
+    }, exchangeRate), 'Zhipu GLM', 'official-page', {
       currency: 'CNY',
       unit: '1M tokens',
       ratesPerMTok: {
         input,
         output,
-        cachedInput: cachedInput ?? input,
+        cachedInput,
         cacheWrite5m: input,
         cacheWrite1h: input
       },
@@ -852,19 +867,6 @@ function parseZaiModels(body, exchangeRate) {
       sourceUnit: '元 / 1M tokens'
     });
   }).filter(Boolean);
-}
-
-// 价格数组不带档位标注，可能按 [促销, 标准] 或 [短上下文, 长上下文] 排列，固定取末位会错档：
-// 优先取与内置表当前 CNY 价相等的档位（沿用现价），对不上再取末位（真调价时进 diff 人工核对）
-function lastPriceValue(block, field, baselineCny) {
-  const array = block.match(new RegExp(`${field}:\\[([^\\]]*)\\]`))?.[1];
-  if (!array) return null;
-  const values = (array.match(/"([^"]*)"/g) || [])
-    .map(value => cnyPriceFromValue(value.replace(/"/g, '')))
-    .filter(value => value != null);
-  if (!values.length) return null;
-  if (baselineCny != null && values.includes(baselineCny)) return baselineCny;
-  return values[values.length - 1];
 }
 
 function cnyPriceFromValue(value) {
@@ -1299,13 +1301,6 @@ function rateModel(provider, model, rates: ParsedRates, sourceProvider, pricingF
   };
   if (note) row.note = note;
   return row;
-}
-
-function modelBlock(body, label) {
-  const start = body.indexOf(`name:"${label}"`);
-  if (start < 0) return null;
-  const next = body.indexOf('{name:', start + label.length + 8);
-  return body.slice(start, next > start ? next : start + 1200);
 }
 
 function cnyPrice(block, pattern) {
