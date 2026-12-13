@@ -176,6 +176,18 @@ test('calculates the official GPT-6.2 Astra and Sol API rates', () => {
   assert.equal(sol.totalUSD, 14.6);
 });
 
+test('calculates the official GPT-6.3 Astra API rate', () => {
+  const tokens = { input: 1_000_000, cacheRead: 1_000_000, cacheWrite: 1_000_000, output: 1_000_000 };
+  const cost = calculateOfficialCost('gpt-6-3-astra', tokens);
+
+  assert.equal(cost.priced, true);
+  assert.equal(cost.provider, 'openai');
+  assert.equal(cost.resolvedModel, 'gpt-6.3-astra');
+  assert.deepEqual(cost.ratesPerMTok, { input: 8, cachedInput: 0.4, cacheWrite: 10, output: 40 });
+  assert.equal(cost.totalUSD, 58.4);
+  assert.equal(calculateOfficialCost('gpt-6.3-astra-wm', tokens).resolvedModel, 'gpt-6.3-astra');
+});
+
 test('prices WorkBuddy space-bunny and Claude Sonnet 5.5', () => {
   const bunny = calculateOfficialCost('space-bunny', {
     input: 1_000_000,

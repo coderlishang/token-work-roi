@@ -17,6 +17,8 @@ test('modelTier classifies heavy, mid, light and unpriced models', () => {
   assert.equal(modelTier('gpt-6.1-sol', 'priced'), 'heavy');
   assert.equal(modelTier('gpt-6-1-sol', 'priced'), 'heavy');
   assert.equal(modelTier('gpt-6.2-astra', 'priced'), 'heavy');
+  assert.equal(modelTier('gpt-6.3-astra', 'priced'), 'heavy');
+  assert.equal(modelTier('gpt-6-3-astra', 'priced'), 'heavy');
   assert.equal(modelTier('gpt-6-2-astra', 'priced'), 'heavy');
   assert.equal(modelTier('gpt-6.2-sol', 'priced'), 'heavy');
   assert.equal(modelTier('gpt-6-2-sol', 'priced'), 'heavy');
