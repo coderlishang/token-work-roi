@@ -38,6 +38,10 @@ test('modelTier classifies heavy, mid, light and unpriced models', () => {
   assert.equal(modelTier('kimi-k2-5', 'priced'), 'light');
   assert.equal(modelTier('kimi-k3.1-pro', 'priced'), 'mid');
   assert.equal(modelTier('kimi-k3-1-pro-highspeed', 'priced'), 'mid');
+  assert.equal(modelTier('kimi-k3.2-flash', 'priced'), 'light');
+  assert.equal(modelTier('kimi-k3-2-flash', 'priced'), 'light');
+  assert.equal(modelTier('grok-4.7', 'priced'), 'mid');
+  assert.equal(modelTier('grok-4-6', 'priced'), 'mid');
   assert.equal(modelTier('gpt-5.3-codex-spark', 'unpriced'), 'unpriced');
   assert.equal(modelTier('<synthetic>', ''), 'unpriced');
 });
