@@ -60,6 +60,10 @@ export function normalizeModelForGrouping(modelId, usageDate = null) {
   // WorkBuddy logs hy4 usage as hy4-free; Tencent lists no free tier for hy4.
   if (name === 'hy4-free') return applyConfiguredModelAlias('hy4', usageDate);
 
+  // flash 系列的免费档标签同样归到真实模型名，腾讯目录价与 hy4 flash 相同
+  if (name === 'hy4-flash-free') return applyConfiguredModelAlias('hy4-flash', usageDate);
+  if (name === 'hy4.1-flash-free') return applyConfiguredModelAlias('hy4.1-flash', usageDate);
+
   // WorkBuddy recorded this release label for the Kimi K3 model. Keep the
   // canonical model name stable without treating later K3 variants as K3.
   if (name === 'kimi-k3-1') return applyConfiguredModelAlias('kimi-k3', usageDate);

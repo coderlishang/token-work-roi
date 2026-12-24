@@ -1249,3 +1249,84 @@ test('gemini-3.6-flash switches from launch promo to standard rates on 2027-01-0
   assert.ok(standard.totalUSD > promo.totalUSD);
   assert.equal(calculateOfficialCost('gemini-3.6-flash', tokens).totalUSD, promo.totalUSD);
 });
+
+test('prices the latest Chinese vendor models at their official CNY rates', () => {
+  const cnyCases: Array<[string, string, number, number, number]> = [
+    // 模型, 厂商, 输入元, 输出元, 缓存命中元
+    ['kimi-k3.2-flash', 'Kimi', 2, 8, 0.04],
+    ['hy4.1-flash', 'Tencent Hunyuan', 0.5, 2, 0.02],
+    ['qwen4-max', 'Qwen', 10, 30, 10],
+    ['minimax-m4', 'MiniMax', 5, 20, 0.3],
+    ['minimax-m4-highspeed', 'MiniMax', 10, 40, 0.6],
+    ['step-5', 'StepFun', 7, 20, 0.7]
+  ];
+  for (const [model, provider, inputCny, outputCny, cachedCny] of cnyCases) {
+    const cost = calculateOfficialCost(model, { input: 1_000_000, cacheRead: 1_000_000, output: 1_000_000 });
+    assert.equal(cost.priced, true, model);
+    assert.equal(cost.provider, provider, model);
+    assert.equal(cost.resolvedModel, model, model);
+    const row = OFFICIAL_PRICE_TABLE.find(rate => rate.model === model);
+    assert.ok(row?.officialRatesPerMTok, model);
+    const official = row.officialRatesPerMTok.ratesPerMTok;
+    assert.equal(official.input, inputCny, model);
+    assert.equal(official.output, outputCny, model);
+    assert.equal(official.cachedInput, cachedCny, model);
+    const rate = row.officialRatesPerMTok.exchangeRate;
+    assert.ok(Math.abs(cost.ratesPerMTok.input - inputCny / rate) < 1e-15, model);
+    assert.ok(Math.abs(cost.ratesPerMTok.output - outputCny / rate) < 1e-15, model);
+  }
+});
+
+test('prices the WorkBuddy free-tier labels of the latest Tencent flash models', () => {
+  const flash = calculateOfficialCost('hy4-flash-free', { input: 1_000_000 });
+  const flashNew = calculateOfficialCost('hy4.1-flash-free', { input: 1_000_000 });
+  const newModel = calculateOfficialCost('hy4.1-flash', { input: 1_000_000 });
+
+  assert.equal(flash.priced, true);
+  assert.equal(flash.resolvedModel, 'hy4-flash');
+  assert.equal(flashNew.priced, true);
+  assert.equal(flashNew.resolvedModel, 'hy4.1-flash');
+  assert.equal(newModel.resolvedModel, 'hy4.1-flash');
+  assert.equal(flashNew.totalUSD, newModel.totalUSD);
+});
+
+test('prices the latest overseas vendor models at their official rates', () => {
+  const cases: Array<[string, string, number, number]> = [
+    // 模型, 厂商, 输入美元, 输出美元
+    ['claude-opus-5-6', 'anthropic', 4, 20],
+    ['claude-opus-5.6', 'anthropic', 4, 20],
+    ['claude-sonnet-5-6', 'anthropic', 2, 10],
+    ['grok-4.7', 'xai', 2, 6],
+    ['gemini-helium', 'Gemini', 1.5, 7.5],
+    ['gpt-image-2.6-sunburst', 'openai', 8, 30],
+    ['gpt-image-2.6-flare', 'openai', 8, 30],
+    ['gpt-6.2-cyber', 'openai', 40, 200],
+    ['gpt-6-cyber', 'openai', 20, 100],
+    ['gpt-6-rosalind', 'openai', 10, 50],
+    ['chat-latest', 'openai', 5, 30]
+  ];
+  for (const [model, provider, input, output] of cases) {
+    const cost = calculateOfficialCost(model, { input: 1_000_000, output: 1_000_000 });
+    assert.equal(cost.priced, true, model);
+    assert.equal(cost.provider, provider, model);
+    assert.equal(cost.ratesPerMTok.input, input, model);
+    assert.equal(cost.ratesPerMTok.output, output, model);
+  }
+  const opus = calculateOfficialCost('claude-opus-5.6', { cacheRead: 1_000_000, cacheWrite: 1_000_000 });
+  assert.equal(opus.ratesPerMTok.cachedInput, 0.2);
+  assert.equal(opus.ratesPerMTok.cacheWrite, 5);
+  const autoReview = calculateOfficialCost('codex-auto-review', { input: 1_000_000 });
+  assert.equal(autoReview.priced, false);
+  assert.equal(autoReview.totalUSD, 0);
+});
+
+test('keeps the Step 5 Preview cache-hit price on its official adjustment schedule', () => {
+  const tokens = { input: 1_000_000, cacheRead: 1_000_000, output: 1_000_000 };
+  const before = calculateOfficialCost('step-5-preview', tokens, { usageDate: '2026-10-13' });
+  const after = calculateOfficialCost('step-5-preview', tokens, { usageDate: '2026-10-14' });
+  const row = OFFICIAL_PRICE_TABLE.find(rate => rate.model === 'step-5-preview');
+  assert.ok(row?.officialRatesPerMTok);
+  const rate = row.officialRatesPerMTok.exchangeRate;
+  assert.ok(Math.abs(before.ratesPerMTok.cachedInput - 0.35 / rate) < 1e-15);
+  assert.ok(Math.abs(after.ratesPerMTok.cachedInput - 0.7 / rate) < 1e-15);
+});

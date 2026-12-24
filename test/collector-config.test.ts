@@ -122,3 +122,10 @@ test('scoped model aliases with a malformed cutoff are skipped instead of misatt
     else process.env.TOKEN_WORK_CONFIG = old;
   }
 });
+
+test('free-tier hy4 labels normalize to the real model names', async () => {
+  const { normalizeModelForGrouping } = await import('../src/collectors/utils.ts');
+  assert.equal(normalizeModelForGrouping('hy4-free'), 'hy4');
+  assert.equal(normalizeModelForGrouping('hy4-flash-free'), 'hy4-flash');
+  assert.equal(normalizeModelForGrouping('hy4.1-flash-free'), 'hy4.1-flash');
+});

@@ -17,7 +17,7 @@ const MAX_PRICING_ASSET_BYTES = 4 * 1024 * 1024;
 const MAX_PRICING_ASSETS = 4;
 // 本模块顶层有 await(第 98 行起),解析函数在其求值期间被调用;
 // 解析器用到的模块级常量必须声明在顶层 await 之前,否则 TDZ
-const KIMI_MODEL_PATTERN = /^kimi-(?:k3(?:\.1-pro(?:-highspeed)?)?|k2\.7-code(?:-highspeed)?|k2\.6)$/;
+const KIMI_MODEL_PATTERN = /^kimi-(?:k3(?:\.1-pro(?:-highspeed)?|\.2-flash)?|k2\.7-code(?:-highspeed)?|k2\.6)$/;
 // 分组标题(如 基础 tokens/上下文缓存)不是数据列,定位列前必须剔除,否则列索引整体偏移
 const KIMI_GROUP_TITLES = ['基础 tokens', '上下文缓存'];
 
@@ -57,10 +57,18 @@ const STABLE_ALIASES = new Map([
   ['openai::gpt-5-4-nano', ['gpt-5.4-nano', 'gpt-5-4-nano']],
   ['openai::gpt-image-2-5-sunburst', ['gpt-image-2.5-sunburst', 'gpt-image-2-5-sunburst']],
   ['openai::gpt-image-2-5-flare', ['gpt-image-2.5-flare', 'gpt-image-2-5-flare']],
+  ['openai::gpt-image-2-6-sunburst', ['gpt-image-2.6-sunburst', 'gpt-image-2-6-sunburst']],
+  ['openai::gpt-image-2-6-flare', ['gpt-image-2.6-flare', 'gpt-image-2-6-flare']],
+  ['openai::gpt-6-2-cyber', ['gpt-6.2-cyber', 'gpt-6-2-cyber']],
+  ['openai::gpt-6-cyber', ['gpt-6-cyber']],
+  ['openai::gpt-6-rosalind', ['gpt-6-rosalind']],
+  ['openai::chat-latest', ['chat-latest']],
+  ['openai::codex-auto-review', ['codex-auto-review']],
   ['deepseek::deepseek-v4-flash', ['deepseek-v4-flash', 'deepseek-v4-flash-0731', 'deepseek-v4-flash-vision-exp', 'deepseek-chat', 'deepseek-reasoner']],
   ['deepseek::deepseek-flash', ['deepseek-flash', 'deepseek-v4.1-flash', 'deepseek-v4-1-flash', 'deepseek-v4.1-flash-economy', 'deepseek-v4-1-flash-economy']],
   ['minimax::minimax-m3', ['minimax-m3', 'minimax-m-3']],
   ['xai::grok-4-6', ['grok-4.6', 'grok-4-6']],
+  ['xai::grok-4-7', ['grok-4.7', 'grok-4-7']],
   ['xai::grok-4-5', ['grok-4.5', 'grok-4-5']],
   ['xai::grok-4-3', ['grok-4.3', 'grok-4-3']],
   ['xai::grok-4-20-0309-reasoning', ['grok-4.20-0309-reasoning', 'grok-4-20-0309-reasoning', 'grok-4.20']],
@@ -69,8 +77,10 @@ const STABLE_ALIASES = new Map([
   ['xai::grok-build-0-1', ['grok-build-0.1', 'grok-build-0-1']],
   ['anthropic::claude-opus-4-5', ['claude-opus-4-5', 'claude-opus-4.5']],
   ['anthropic::claude-opus-5-5', ['claude-opus-5-5', 'claude-opus-5.5']],
+  ['anthropic::claude-opus-5-6', ['claude-opus-5-6', 'claude-opus-5.6']],
   ['anthropic::claude-sonnet-4-5', ['claude-sonnet-4-5', 'claude-sonnet-4.5']],
   ['anthropic::claude-sonnet-5-5', ['claude-sonnet-5-5', 'claude-sonnet-5.5']],
+  ['anthropic::claude-sonnet-5-6', ['claude-sonnet-5-6', 'claude-sonnet-5.6']],
   ['anthropic::claude-haiku-5-5', ['claude-haiku-5-5', 'claude-haiku-5.5']],
   ['workbuddy::space-bunny', ['space-bunny', 'space-bunny-alpha']],
   ['gemini::gemini-3-8-flash', ['gemini-3.8-flash', 'gemini-3-8-flash']],
@@ -80,6 +90,7 @@ const STABLE_ALIASES = new Map([
   ['gemini::gemini-2-5-flash-lite', ['gemini-2.5-flash-lite', 'gemini-2-5-flash-lite']],
   ['gemini::gemini-3-1-flash-image', ['gemini-3.1-flash-image', 'gemini-3-1-flash-image', 'gemini-3.1-flash-image-preview']],
   ['gemini::gemini-3-1-flash-lite-image', ['gemini-3.1-flash-lite-image', 'gemini-3-1-flash-lite-image', 'gemini-3.1-flash-lite-image-preview']],
+  ['gemini::gemini-helium', ['gemini-helium']],
   ['gemini::gemini-3-pro-image', ['gemini-3-pro-image', 'gemini-3-pro-image-preview']],
   ['xiaomi::mimo-v2.5-pro', ['mimo-v2.5-pro', 'mimo-v2-pro']],
   ['zhipu glm::glm-5-3', ['glm-5.3', 'glm-5-3']],
@@ -95,6 +106,7 @@ const STABLE_ALIASES = new Map([
   ['zhipu glm::glm-4.5v', ['glm-4.5v', 'glm-4-5v']],
   ['qwen::qwen3.7-plus', ['qwen3.7-plus', 'qwen3-7-plus']],
   ['qwen::qwen3-8', ['qwen3.8', 'qwen3-8', 'qwen3.8-max', 'qwen3-8-max']],
+  ['qwen::qwen4-max', ['qwen4-max']],
   ['qwen::qwen3.7-max', ['qwen3.7-max', 'qwen3-7-max']],
   ['qwen::qwen3.6-flash', ['qwen3.6-flash', 'qwen3-6-flash']],
   ['qwen::qwen3-coder-plus', ['qwen3-coder-plus', 'qwen3-coder']],
@@ -104,15 +116,21 @@ const STABLE_ALIASES = new Map([
   ['tencent hunyuan::hy3', ['hy3', 'hy-3', 'hunyuan-hy3', 'hy3-x', 'hy3_x', 'hunyuan-hy3-x', 'hunyuan_hy3_x']],
   ['tencent hunyuan::hy4', ['hy4', 'hy-4', 'hunyuan-hy4', 'hunyuan-hy-4', 'hy4-free']],
   ['tencent hunyuan::hy4-preview', ['hy4-preview', 'hy-4-preview', 'hunyuan-hy4-preview', 'hunyuan-hy-4-preview']],
-  ['tencent hunyuan::hy4-flash', ['hy4-flash', 'hy-4-flash', 'hunyuan-hy4-flash', 'hunyuan-hy-4-flash']],
+  ['tencent hunyuan::hy4-flash', ['hy4-flash', 'hy-4-flash', 'hunyuan-hy4-flash', 'hunyuan-hy-4-flash', 'hy4-flash-free']],
+  ['tencent hunyuan::hy4-1-flash', ['hy4.1-flash', 'hy4-1-flash', 'hy-4-1-flash', 'hunyuan-hy4-1-flash', 'hunyuan-hy-4-1-flash', 'hy4-1-flash-free']],
   ['kimi::kimi-k3-1-pro', ['kimi-k3.1-pro', 'kimi-k3-1-pro']],
-  ['kimi::kimi-k3-1-pro-highspeed', ['kimi-k3.1-pro-highspeed', 'kimi-k3-1-pro-highspeed']]
+  ['kimi::kimi-k3-1-pro-highspeed', ['kimi-k3.1-pro-highspeed', 'kimi-k3-1-pro-highspeed']],
+  ['kimi::kimi-k3-2-flash', ['kimi-k3.2-flash', 'kimi-k3-2-flash']],
+  ['minimax::minimax-m4', ['minimax-m4']],
+  ['minimax::minimax-m4-highspeed', ['minimax-m4-highspeed']],
+  ['stepfun::step-5', ['step-5']]
 ]);
 // xAI 模型卡：逐模型做名称与美元价双向校验，对不上的模型跳过，由 fallback 沿用内置价
 // 顶层 await 抓取期间就会进解析器，本常量必须声明在抓取之前，否则解析时处于 TDZ
 const XAI_MODEL_SPECS = [
   { model: 'grok-4.5', label: /grok[\s-]*4\.5/, input: 2, cachedInput: 0.3, output: 6, note: 'xAI Grok 4.5 public model page lists input and output rates; cached-input rate verified against the official models page.' },
   { model: 'grok-4.6', label: /grok[\s-]*4\.6/, input: 2, cachedInput: 0.5, output: 6, note: 'xAI Grok 4.6 public model page rate; cached input is input × 0.25.' },
+  { model: 'grok-4.7', label: /grok[\s-]*4\.7/, input: 2, cachedInput: 0.5, output: 6, note: 'xAI Grok 4.7 public model page rate; cached input is input × 0.25. Prompts of 200k tokens or more bill input at $4, cached input at $1 and output at $12, which aggregated usage records cannot distinguish.' },
   { model: 'grok-4.3', label: /grok[\s-]*4\.3/, input: 1.25, cachedInput: 0.2, output: 2.5, note: 'xAI Grok 4.3 public model page rate; cached input is input × 0.1.' },
   { model: 'grok-4.20-0309-reasoning', label: /grok[\s-]*4\.20[\s\S]{0,60}reasoning/, input: 1.25, cachedInput: 0.2, output: 2.5, note: 'xAI Grok 4.20 reasoning (0309 release) public model page rate; cached input is input × 0.1.' },
   { model: 'grok-4.20-0309-non-reasoning', label: /grok[\s-]*4\.20[\s\S]{0,60}non-reasoning/, input: 1.25, cachedInput: 0.2, output: 2.5, note: 'xAI Grok 4.20 non-reasoning (0309 release) public model page rate; cached input is input × 0.1.' },
@@ -538,6 +556,7 @@ function parseSourceModels(source, body, exchangeRate) {
   if (isQwenSource(source)) return parseQwenModels(body, exchangeRate);
   if (isTencentHunyuanSource(source)) return parseTencentHunyuanModels(body, exchangeRate);
   if (isMiniMaxSource(source)) return parseMiniMaxModels(body, exchangeRate);
+  if (source.provider === 'StepFun') return parseStepFunModels(body, exchangeRate);
   return [];
 }
 
@@ -558,7 +577,8 @@ function sourceHasPricingParser(source) {
     || source.provider === 'Kimi'
     || isQwenSource(source)
     || isTencentHunyuanSource(source)
-    || isMiniMaxSource(source);
+    || isMiniMaxSource(source)
+    || source.provider === 'StepFun';
 }
 
 function parseOpenAiGpt6AstraModel(body) {
@@ -708,12 +728,14 @@ function parseAnthropicModels(body) {
   const opus = rates.find(rate => rate.label.includes('opus 4.8'));
   const opus5 = rates.find(rate => /opus\s+5(?![.-]\d)/.test(rate.label));
   const opus55 = rates.find(rate => rate.label.includes('opus 5.5'));
+  const opus56 = rates.find(rate => rate.label.includes('opus 5.6'));
   const fable5 = rates.find(rate => /fable\s+5(?![.-]\d)/.test(rate.label));
   const fable51 = rates.find(rate => rate.label.includes('fable 5.1'));
   const fable52 = rates.find(rate => rate.label.includes('fable 5.2'));
   // 5.5 卡片不能给 sonnet 5 供价，须各自命中
   const sonnet5 = rates.find(rate => /sonnet\s+5(?![.-]\d)/.test(rate.label));
   const sonnet55 = rates.find(rate => rate.label.includes('sonnet 5.5'));
+  const sonnet56 = rates.find(rate => rate.label.includes('sonnet 5.6'));
   const haiku55 = rates.find(rate => rate.label.includes('haiku 5.5'));
   const sonnet = rates.find(rate => rate.label.includes('sonnet 4.6'));
   const opus45 = rates.find(rate => rate.label.includes('opus 4.5'));
@@ -725,10 +747,12 @@ function parseAnthropicModels(body) {
     rateModel('anthropic', 'claude-fable-5.2', fable52, 'anthropic', 'official-page', null, 'First-party Claude Fable 5.2 pricing; cache write defaults to 5-minute prompt caching.'),
     rateModel('anthropic', 'claude-opus-5', opus5, 'anthropic'),
     rateModel('anthropic', 'claude-opus-5-5', opus55, 'anthropic'),
+    rateModel('anthropic', 'claude-opus-5-6', opus56, 'anthropic'),
     ...['claude-opus-4-8', 'claude-opus-4-7', 'claude-opus-4-6'].map(model => rateModel('anthropic', model, opus, 'anthropic')),
     rateModel('anthropic', 'claude-opus-4-5', opus45, 'anthropic'),
     rateModel('anthropic', 'claude-sonnet-5', sonnet5, 'anthropic'),
     rateModel('anthropic', 'claude-sonnet-5-5', sonnet55, 'anthropic'),
+    rateModel('anthropic', 'claude-sonnet-5-6', sonnet56, 'anthropic'),
     rateModel('anthropic', 'claude-sonnet-4-6', sonnet, 'anthropic'),
     rateModel('anthropic', 'claude-sonnet-4-5', sonnet45, 'anthropic'),
     rateModel('anthropic', 'claude-haiku-5-5', haiku55, 'anthropic'),
@@ -1088,7 +1112,9 @@ function parseKimiTable(table, extractCells, extractModel, exchangeRate) {
       ratesPerMTok: rates,
       exchangeRate: exchangeRate.rate,
       sourceUnit: '元 / 1M tokens'
-    }, 'Official Kimi API CNY rate parsed from the current model pricing pages.'));
+    }, model === 'kimi-k3.2-flash'
+      ? 'Official Kimi API CNY rate parsed from the current model pricing pages. The model is published with a rate but is not yet open on the API platform.'
+      : 'Official Kimi API CNY rate parsed from the current model pricing pages.'));
   }
   return models;
 }
@@ -1133,7 +1159,7 @@ function parseTencentHunyuanModels(body, exchangeRate) {
   const text = tableText(body);
   const models: Array<[string, RegExp]> = [
     ['hy3', /Hy3/i],
-    ['hy4', /Hy4(?!\s*-?\s*Preview)/i],
+    ['hy4', /Hy4(?!\s*-?\s*Preview)(?!\s*[.-]\s*\d)/i],
     ['hy4-preview', /Hy4\s*-?\s*Preview/i],
     ['hy4-flash', /Hy4\s*-?\s*Flash/i]
   ];
@@ -1159,6 +1185,7 @@ function parseTencentHunyuanModels(body, exchangeRate) {
 
 function parseQwenModels(body, exchangeRate) {
   const pairs = [
+    ['qwen4-max', 'qwen4-max'],
     ['qwen3.8', 'qwen3.8-max'],
     ['qwen3.8-flash', 'qwen3.8-flash'],
     ['qwen3.7-plus', 'qwen3.7-plus'],
@@ -1384,19 +1411,66 @@ function isMiniMaxSource(source) {
 }
 
 function parseMiniMaxModels(body, exchangeRate) {
-  const row = body.match(/MiniMax-M3\.1-Flash<\/strong><\/td>\s*<td[^>]*>([\d.]+)<\/td>\s*<td[^>]*>([\d.]+)<\/td>\s*<td[^>]*>([\d.]+)<\/td>/i);
-  if (!row) return [];
-  const [input, output, cachedInput] = row.slice(1).map(Number);
-  if (![input, output, cachedInput].every(value => Number.isFinite(value) && value >= 0)) return [];
-  const rates = cnyToUsdRates({ input, output, cachedInput, cacheWrite5m: input, cacheWrite1h: input }, exchangeRate);
-  if (!rates) return [];
-  return [rateModel('MiniMax', 'minimax-m3.1-flash', rates, 'MiniMax', 'official-page', {
-    currency: 'CNY',
-    unit: '1M tokens',
-    ratesPerMTok: { input, output, cachedInput, cacheWrite5m: input, cacheWrite1h: input },
-    exchangeRate: exchangeRate.rate,
-    sourceUnit: '元 / 1M tokens'
-  })];
+  // 官方价页按「模型 / 输入 / 输出 / 缓存读取」四列给出元价
+  const targets = new Map([
+    ['MiniMax-M4-Highspeed', 'minimax-m4-highspeed'],
+    ['MiniMax-M4', 'minimax-m4'],
+    ['MiniMax-M3.1-Flash', 'minimax-m3.1-flash']
+  ]);
+  const models = [];
+  for (const rowMatch of body.matchAll(/<tr>([\s\S]*?)<\/tr>/g)) {
+    const row = rowMatch[1];
+    const name = row.match(/<strong>(MiniMax-[^<]*)<\/strong>/)?.[1];
+    const model = name ? targets.get(name) : null;
+    if (!model) continue;
+    const cells = Array.from(row.matchAll(/<td[^>]*>([\d.]+)<\/td>/g), match => Number(match[1]));
+    if (cells.length < 3) continue;
+    const [input, output, cachedInput] = cells;
+    if (![input, output, cachedInput].every(value => Number.isFinite(value) && value >= 0)) continue;
+    const cnyRates = { input, output, cachedInput, cacheWrite5m: input, cacheWrite1h: input };
+    const rates = cnyToUsdRates(cnyRates, exchangeRate);
+    if (!rates) continue;
+    models.push(rateModel('MiniMax', model, rates, 'MiniMax', 'official-page', {
+      currency: 'CNY',
+      unit: '1M tokens',
+      ratesPerMTok: cnyRates,
+      exchangeRate: exchangeRate.rate,
+      sourceUnit: '元 / 1M tokens'
+    }, 'Official MiniMax API standard-tier RMB rate converted to USD; priority service is 1.5x and not applied by default.'));
+  }
+  return models.filter(Boolean);
+}
+
+// 阶跃定价页按「Model ID / 计费时段 / 输入(未命中) / 输入(命中) / 输出」给出元价
+function parseStepFunModels(body, exchangeRate) {
+  const targets = new Map([
+    ['step-5', 'step-5'],
+    ['step-5-preview', 'step-5-preview']
+  ]);
+  const models = [];
+  for (const rowMatch of body.matchAll(/<tr>([\s\S]*?)<\/tr>/g)) {
+    const row = rowMatch[1];
+    const name = row.match(/<code>(step-[^<]*)<\/code>/)?.[1];
+    const model = name ? targets.get(name) : null;
+    if (!model) continue;
+    const cells = Array.from(row.matchAll(/<td[^>]*>([\d.]+)<\/td>/g), match => Number(match[1]));
+    if (cells.length < 3) continue;
+    const [input, cachedInput, output] = cells;
+    if (![input, cachedInput, output].every(value => Number.isFinite(value) && value >= 0)) continue;
+    const cnyRates = { input, cachedInput, output, cacheWrite5m: input, cacheWrite1h: input };
+    const rates = cnyToUsdRates(cnyRates, exchangeRate);
+    if (!rates) continue;
+    models.push(rateModel('StepFun', model, rates, 'StepFun', 'official-page', {
+      currency: 'CNY',
+      unit: '1M tokens',
+      ratesPerMTok: cnyRates,
+      exchangeRate: exchangeRate.rate,
+      sourceUnit: '元 / 1M tokens'
+    }, model === 'step-5-preview'
+      ? 'Official StepFun Open Platform RMB rate converted to USD at the last verified refresh rate. The cache-hit price was raised from RMB 0.35 to 0.70 per 1M tokens on 2026-10-14; usage before that date keeps the older rate.'
+      : 'Official StepFun Open Platform RMB rate converted to USD at the last verified refresh rate.'));
+  }
+  return models.filter(Boolean);
 }
 
 function isOpenAiGpt61SolSource(source) {
