@@ -1668,3 +1668,36 @@ test('单页用量更正不会修改读取中的分段窗口，明细和二次�
   assert.equal(original.revise(now - 2073, now - 2072, [{ ...updates[0], inputTokens: -1 }, updates[1]]), null);
   assert.equal((updated as typeof original).revise(now - 2073, now - 2072, updates), null);
 });
+
+test('大窗口明细页保留并列事件，后续页完整计入五类用量', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'token-work-live-tail-'));
+  const dbPath = join(dir, 'usage.sqlite');
+  const db = openDb(dbPath);
+  const now = Date.now();
+  const add = db.prepare(`
+    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < ?)
+    INSERT INTO token_events(event_id, device, source, session_id, timestamp, input_tokens, output_tokens,
+      cache_read_tokens, cache_creation_tokens, reasoning_tokens, tool_category, file_extension)
+    SELECT ? || i, 'box', 'Codex CLI', 's', ?, 1, 2, 3, 4, 5, 'edit', 'ts' FROM n
+  `);
+  add.run(27, 'top-', new Date(now - 60000).toISOString());
+  add.run(17000, 'middle-', new Date(now - 120000).toISOString());
+  add.run(100, 'end-', new Date(now - 180000).toISOString());
+  const server = startTestServer({ dbPath });
+  try {
+    const port = await waitForTestServer(server, { path: '/api/source-health' });
+    for (const windowMinutes of [8640, 15]) {
+      const res = await fetch('http://127.0.0.1:' + port + '/api/live?windowMinutes=' + windowMinutes);
+      assert.equal(res.status, 200);
+      const { recentEvents, totals } = await res.json();
+      assert.equal(totals.requestCount, 17127);
+      assert.equal(totals.totalTokens, 17127 * 15);
+      assert.equal(recentEvents.length, 25);
+      assert.ok(recentEvents.every(row => row.eventId.startsWith('top-') && row.toolCategory === 'edit' && row.fileExtension === 'ts'));
+    }
+  } finally {
+    await stopTestServer(server.child);
+    db.close();
+    await removeTempDir(dir);
+  }
+});

@@ -1665,15 +1665,22 @@ db.function('token_work_live_event', { directOnly: true },
     return 1;
   });
 
+// 后续页不再传递三个恒为空的明细列。相同函数名由 SQLite 按参数个数选择。
+db.function('token_work_live_event', { directOnly: true },
+  (device, source, session, time, model, input, output, read, write, reasoning) => {
+    if (liveSink) liveSink.push(null, device, source, session, time, model, input, output, read, write, reasoning, null, null);
+    else appendLiveEvent(liveTarget, null, device, source, session, time, model, input, output, read, write, reasoning, null, null);
+    return 1;
+  });
+
 function liveEventRows(since: string, before?: string, rows: LiveRows = [], totalsOnly = false) {
+  const usage = `device, source, session_id, timestamp, model, input_tokens, output_tokens,
+    cache_read_tokens, cache_creation_tokens, reasoning_tokens`;
+  const fields = totalsOnly ? usage : `event_id, ${usage}, tool_category, file_extension`;
   const statement = db.prepare(`
-    SELECT SUM(token_work_live_event(event_id, device, source, session_id, timestamp, model,
-      input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, reasoning_tokens,
-      tool_category, file_extension))
+    SELECT SUM(token_work_live_event(${fields}))
     FROM (
-      SELECT ${totalsOnly ? 'NULL AS event_id' : 'event_id'}, device, source, session_id, timestamp, model,
-        input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, reasoning_tokens,
-        ${totalsOnly ? 'NULL AS tool_category, NULL AS file_extension' : 'tool_category, file_extension'}
+      SELECT ${fields}
       FROM token_events
       WHERE timestamp >= ? ${before ? 'AND timestamp < ?' : ''}
       ORDER BY timestamp DESC LIMIT -1
@@ -2630,6 +2637,14 @@ function livePage(since: string, before: string | null, slice: boolean, rows?: L
   }
   liveSink = (cut || continuing ? sink?.() : null) || null;
   try {
+    // 仅对已确认需要分页的大窗缩短明细页，同一时间戳始终一起读取。
+    if (cut && liveSink && !continuing && !liveSink.detailReady) {
+      const head = db.prepare(`
+        SELECT timestamp FROM token_events WHERE timestamp >= ? ${before ? 'AND timestamp < ?' : ''}
+        ORDER BY timestamp DESC LIMIT 1 OFFSET 24
+      `).get(...(before ? [cut, before] : [cut]))?.timestamp;
+      if (typeof head === 'string' && head > cut && !/[\0\uFFFD]/.test(head)) cut = head;
+    }
     return { rows: liveEventRows(cut ?? since, before ?? undefined, rows, totalsOnly || liveSink?.detailReady), before: cut };
   } finally {
     liveSink = null;
