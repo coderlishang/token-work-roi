@@ -3,15 +3,11 @@ import { open } from 'node:fs/promises';
 import { loadCollectorConfig } from '../collector-config.ts';
 
 const REASONING_TIERS = new Set(['minimal', 'low', 'medium', 'high', 'xhigh', 'auto', 'none']);
-const CHINA_DATE_FORMATTER = new Intl.DateTimeFormat('en-CA', {
-  timeZone: 'Asia/Shanghai',
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit'
-});
+let chinaDateFormatter: Intl.DateTimeFormat | undefined;
 
 // 1992 年起上海无夏令时。相邻事件只保留一个北京时间日，早期日期仍逐条走 ICU。
-const standardTimeStart = Date.UTC(1992, 0, 1);
+export const standardTimeStart = Date.UTC(1992, 0, 1);
+const firstExtendedDay = Date.UTC(10000, 0, 1) / 86_400_000;
 let recentDay = NaN;
 let recentDate = '';
 
@@ -29,16 +25,16 @@ export function localDateFromTimestamp(value, fallback = 'unknown') {
   if (Math.abs(ms) > 8.64e15) return fallback;
   const day = ms >= standardTimeStart ? Math.floor((ms + 8 * 3_600_000) / 86_400_000) : NaN;
   if (day === recentDay) return recentDate;
-  const date = new Date(ms);
-
-  // 完整 ICU 可直接返回 ISO 日期。其它地区格式仍按字段拼接。
-  const formatted = CHINA_DATE_FORMATTER.format(date);
-  if (/^\d{4}-\d{2}-\d{2}$/.test(formatted)) {
+  // 四位年份可从北京时间日序取 ISO 日期，历史夏令时和扩展年份仍用 ICU。
+  if (day < firstExtendedDay) {
     recentDay = day;
-    recentDate = formatted;
-    return formatted;
+    recentDate = new Date(day * 86_400_000).toISOString().slice(0, 10);
+    return recentDate;
   }
-  const parts = CHINA_DATE_FORMATTER.formatToParts(date);
+  chinaDateFormatter ??= new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit'
+  });
+  const parts = chinaDateFormatter.formatToParts(new Date(ms));
   const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
   return `${values.year}-${values.month}-${values.day}`;
 }

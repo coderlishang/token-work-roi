@@ -1782,3 +1782,20 @@ test('超容量窗口逐页汇总，在缩窗、扩窗和外部提交后保留�
     await removeTempDir(dir);
   }
 });
+
+test('北京时间日期和时间桶跨夏令时、午夜与闰日时与上海时区一致', async () => {
+  const { localDateFromTimestamp } = await import('../src/collectors/utils.ts');
+  const date = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit'
+  });
+  const time = new Intl.DateTimeFormat('zh-CN', {
+    timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hour12: false
+  });
+  for (const iso of ['1990-07-01T15:30Z', '1992-01-01T00:10Z', '2024-02-28T16:10Z', '2026-12-31T16:10Z']) {
+    const snapshot = buildLiveSnapshot({ now: new Date(iso), windowMinutes: 60 });
+    for (const row of snapshot.pulse.timeline) {
+      assert.equal(row.label, time.format(new Date(row.start)));
+      assert.equal(localDateFromTimestamp(row.start), date.format(new Date(row.start)));
+    }
+  }
+});

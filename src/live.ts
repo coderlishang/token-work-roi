@@ -1,4 +1,4 @@
-import { localDateFromTimestamp } from './collectors/utils.ts';
+import { localDateFromTimestamp, standardTimeStart } from './collectors/utils.ts';
 import { calculateResolvedCost, calculateOfficialCost, resolveOfficialPricing, type PricingData } from './pricing.ts';
 import { providerFromSource } from './provider.ts';
 
@@ -1022,16 +1022,18 @@ function formatInt(value) {
   return Math.round(Number(value || 0)).toLocaleString('en-US');
 }
 
-const bucketLabelFormatter = new Intl.DateTimeFormat('zh-CN', {
-  timeZone: 'Asia/Shanghai',
-  hour: '2-digit',
-  minute: '2-digit',
-  hour12: false
-});
+let bucketLabelFormatter: Intl.DateTimeFormat | undefined;
 
 function formatBucketLabel(ms) {
   const date = new Date(ms);
   if (Number.isNaN(date.getTime())) return '';
+  if (ms >= standardTimeStart) {
+    const hour = (date.getUTCHours() + 8) % 24;
+    return String(hour).padStart(2, '0') + ':' + String(date.getUTCMinutes()).padStart(2, '0');
+  }
+  bucketLabelFormatter ??= new Intl.DateTimeFormat('zh-CN', {
+    timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hour12: false
+  });
   return bucketLabelFormatter.format(date);
 }
 
