@@ -43,6 +43,7 @@ interface LiveCollectionState {
 
 interface BuildLiveSnapshotInput {
   sessions?: InputRecord[];
+  preparedSessions?: ReturnType<typeof prepareLiveSessions>;
   tokenEvents?: InputRecord[];
   packedPrefix?: { window: ReturnType<typeof compactLiveWindow>; since: number };
   normalizedEvents?: ReturnType<typeof normalizeLiveEvents>;
@@ -63,6 +64,7 @@ interface BuildLiveSnapshotInput {
 
 export function buildLiveSnapshot({
   sessions = [],
+  preparedSessions,
   tokenEvents = [],
   runs = [],
   budgetProfiles = [],
@@ -84,9 +86,7 @@ export function buildLiveSnapshot({
   const windowMs = windowMinutes * 60 * 1000;
   const sinceMs = nowMs - windowMs;
 
-  const normalizedSessions = sessions
-    .map(session => normalizeSession(session, pricingData))
-    .filter(row => row.model !== '<synthetic>' || row.totalTokens > 0);
+  const normalizedSessions = preparedSessions ?? prepareLiveSessions(sessions, pricingData);
   const recentSessions = normalizedSessions
     .filter(row => row.lastActivityMs >= sinceMs && row.lastActivityMs <= nowMs);
   // 预算可有独立的窗口和过滤条件，保留完整行供各预算使用。
@@ -1036,18 +1036,24 @@ export function prepareLiveEvents(events: Iterable<InputRecord>) {
 
 // 复用本批行对象。只有本次新读取的数据才在读事务结束后补齐时间和成本。
 export function priceLiveEvents(rows: ReturnType<typeof prepareLiveEvents>, pricingData: PricingData | null) {
+  const price = livePricer(pricingData);
+  for (const row of rows) price(row);
+  return rows;
+}
+
+function livePricer(pricingData: PricingData | null) {
   // 时间相邻的事件往往同源同模型。只保留本次同步计价最近两种报价，跨日重新解析。
   let previous: { model: string; source: string; date: string | null; price: ReturnType<typeof resolveOfficialPricing> } | undefined;
   let alternate: typeof previous;
   let lastTimestamp: string | undefined;
   let lastMs = 0;
-  for (const row of rows) {
-    if (typeof row.timestamp !== 'string' || row.timestamp !== lastTimestamp) {
+  return (row: LiveRows[number], parsed = false) => {
+    if (!parsed && (typeof row.timestamp !== 'string' || row.timestamp !== lastTimestamp)) {
       lastTimestamp = typeof row.timestamp === 'string' ? row.timestamp : undefined;
       lastMs = dateMs(row.timestamp);
     }
-    row.timestampMs = lastMs;
-    if (row.costUSD) continue;
+    if (!parsed) row.timestampMs = lastMs;
+    if (row.costUSD) return;
     // 现代毫秒时间戳可以直接复用，早期时间、秒值和非法输入仍按原规则转换。
     const time = row.timestampMs > 1e12 ? row.timestampMs : row.timestamp;
     const date = localDateFromTimestamp(time, null);
@@ -1068,8 +1074,7 @@ export function priceLiveEvents(rows: ReturnType<typeof prepareLiveEvents>, pric
       cacheWrite: row.cacheCreationTokens,
       reasoning: row.reasoningTokens
     });
-  }
-  return rows;
+  };
 }
 
 export function normalizeLiveEvents(events: Iterable<InputRecord>, pricingData: PricingData | null) {
@@ -1285,4 +1290,176 @@ export function compactLiveWindow(rows: LiveRows, prefix?: {
       return events;
     }
   };
+}
+
+// 分页读取时只保留最近 25 行明细。每段包含 2048 个 36 字节的尾行，最后一段受 2 MiB 上限约束。
+export function liveColumns(pricingData: PricingData | null) {
+  const price = livePricer(pricingData);
+  let day = '', midnight = 0;
+  let priorDevice = '', priorSource = '', priorSession = '', priorModel = '', code = 0;
+  const scratch = liveEvent(null, '', '', '', null, '', 0, 0, 0, 0, 0, null, null, 0);
+  const recent: LiveRows = [];
+  const blockSize = 2048;
+  const blocks: { data: Uint32Array; costs: Float64Array }[] = [];
+  const names: string[] = [], sessions: string[] = [];
+  const ids = new Map<string, number>(), sessionIds = new Map<string, number>();
+  let characters = 0, count = 0, latest = 0, oldest = Infinity, previous = '';
+  const intern = (value: string, table = names, map = ids) => {
+    const known = map.get(value);
+    if (known !== undefined) return known;
+    characters += value.length;
+    const id = table.length;
+    table.push(value);
+    map.set(value, id);
+    return id;
+  };
+  const window = {
+    get length() { return count + recent.length; },
+    get latest() { return latest; },
+    get oldest() { return oldest; },
+    // 只在同一版本复用。跨版本重新读取，不能用短查询证明旧尾部仍然有效。
+    matches() { return false; },
+    visit(since: number, add: (row: LiveRows[number]) => void) {
+      let seen = 0;
+      for (const row of recent) {
+        if (row.timestampMs < since) return seen;
+        add(row);
+        seen++;
+      }
+      const row = liveEvent(null, '', '', '', null, '', 0, 0, 0, 0, 0, null, null, 0);
+      for (const { data, costs } of blocks) {
+        for (let i = 0, p = 0; i < costs.length && seen < count + 25; i++, p += 7) {
+          row.timestampMs = latest - data[p];
+          if (row.timestampMs < since) return seen;
+          const code = data[p + 1];
+          row.device = names[code & 127];
+          row.source = names[(code >>> 7) & 127];
+          row.model = names[(code >>> 14) & 127];
+          row.sessionId = sessions[code >>> 21];
+          row.inputTokens = data[p + 2];
+          row.outputTokens = data[p + 3];
+          row.cacheReadTokens = data[p + 4];
+          row.cacheCreationTokens = data[p + 5];
+          row.reasoningTokens = data[p + 6];
+          row.totalTokens = row.inputTokens + row.outputTokens + row.cacheReadTokens + row.cacheCreationTokens + row.reasoningTokens;
+          row.costUSD = costs[i];
+          add(row);
+          seen++;
+        }
+      }
+      return seen;
+    },
+    read(since: number) {
+      const rows: LiveRows = [];
+      this.visit(since, row => rows.push({ ...row }));
+      return rows;
+    }
+  };
+  return {
+    window,
+    get latest() { return latest; },
+    get detailReady() { return recent.length === 25; },
+    failed: false,
+    push(id, device, source, session, time, model, input, output, read, write, reasoning, tool, extension) {
+      if (this.failed) return;
+      const row = recent.length < 25
+        ? liveEvent(id, device, source, session, time, model || 'unknown',
+          number(input), number(output), number(read), number(write), number(reasoning), tool, extension, 0)
+        : scratch;
+      if (row === scratch) {
+        row.device = device || '';
+        row.source = source || 'unknown';
+        row.sessionId = session || 'unknown-session';
+        row.timestamp = time;
+        row.model = model || 'unknown';
+        row.inputTokens = number(input);
+        row.outputTokens = number(output);
+        row.cacheReadTokens = number(read);
+        row.cacheCreationTokens = number(write);
+        row.reasoningTokens = number(reasoning);
+        row.costUSD = 0;
+      }
+      if (row.model === '<synthetic>' && !(row.inputTokens + row.outputTokens + row.cacheReadTokens
+        + row.cacheCreationTokens + row.reasoningTokens)) return;
+      this.append(row);
+    },
+    append(row: LiveRows[number]) {
+      if (this.failed) return;
+      const time = row.timestamp;
+      if (!time || time !== previous) {
+        // 日界只转换一次。非标准格式、闰秒、24 时和溢出日期交给完整路径。
+        if (typeof time !== 'string' || time.length !== 24 ||
+          !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d\.\d{3}Z$/.test(time)) {
+          this.failed = true;
+          return;
+        }
+        if (!day || !time.startsWith(day)) {
+          day = time.slice(0, 10);
+          midnight = Date.parse(day);
+          if (!Number.isFinite(midnight) || !new Date(midnight).toISOString().startsWith(day)) {
+            this.failed = true;
+            return;
+          }
+        }
+        // 两位和三位十进制字符分别减去 48 × 11 和 48 × 111。
+        const ms = midnight + ((time.charCodeAt(11) * 10 + time.charCodeAt(12) - 528) * 3600
+          + (time.charCodeAt(14) * 10 + time.charCodeAt(15) - 528) * 60
+          + time.charCodeAt(17) * 10 + time.charCodeAt(18) - 528) * 1000
+          + time.charCodeAt(20) * 100 + time.charCodeAt(21) * 10 + time.charCodeAt(22) - 5328;
+        if (ms > oldest) {
+          this.failed = true;
+          return;
+        }
+        oldest = ms;
+        previous = time;
+      }
+      row.timestampMs = oldest;
+      price(row, true);
+      if (recent.length < 25) {
+        if (!recent.length) latest = oldest;
+        for (const field of Object.values(row)) {
+          if (typeof field === 'string') characters += field.length;
+          else if (field != null && typeof field !== 'number') this.failed = true;
+        }
+        if (characters > 32768) this.failed = true;
+        recent.push(row);
+        return;
+      }
+      if (count >= 58254 || typeof row.device !== 'string' || typeof row.source !== 'string'
+        || typeof row.model !== 'string' || typeof row.sessionId !== 'string') {
+        this.failed = true;
+        return;
+      }
+      const index = count % blockSize;
+      if (!index) {
+        const capacity = Math.min(blockSize, 58254 - count);
+        blocks.push({ data: new Uint32Array(capacity * 7), costs: new Float64Array(capacity) });
+      }
+      const { data, costs } = blocks[blocks.length - 1];
+      const p = index * 7;
+      data[p] = latest - oldest;
+      if (row.device !== priorDevice || row.source !== priorSource ||
+        row.sessionId !== priorSession || row.model !== priorModel) {
+        code = intern(priorDevice = row.device) | (intern(priorSource = row.source) << 7)
+          | (intern(priorModel = row.model) << 14) | (intern(priorSession = row.sessionId, sessions, sessionIds) << 21);
+      }
+      // 设备、来源、模型各占 7 位，会话占高 11 位。超限的页不会发布。
+      data[p + 1] = code;
+      data[p + 2] = row.inputTokens;
+      data[p + 3] = row.outputTokens;
+      data[p + 4] = row.cacheReadTokens;
+      data[p + 5] = row.cacheCreationTokens;
+      data[p + 6] = row.reasoningTokens;
+      costs[index] = row.costUSD;
+      this.failed = characters > 65536 || names.length > 128 || sessions.length > 2048 ||
+        latest - data[p] !== oldest || data[p + 2] !== row.inputTokens || data[p + 3] !== row.outputTokens ||
+        data[p + 4] !== row.cacheReadTokens || data[p + 5] !== row.cacheCreationTokens || data[p + 6] !== row.reasoningTokens;
+      count++;
+    }
+  };
+}
+
+export function prepareLiveSessions(sessions: InputRecord[], pricingData: PricingData | null) {
+  return sessions.map(session => normalizeSession(session, pricingData))
+    .filter(row => row.model !== '<synthetic>' || row.totalTokens > 0);
 }

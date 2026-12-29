@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { compactLiveWindow, buildLiveDataFreshness, buildLiveGuardrails, buildLiveSnapshot, normalizeLiveEvents, prepareLiveColumns, priceLiveEvents } from '../src/live.ts';
+import { liveColumns, prepareLiveSessions, compactLiveWindow, buildLiveDataFreshness, buildLiveGuardrails, buildLiveSnapshot, normalizeLiveEvents, prepareLiveColumns, priceLiveEvents } from '../src/live.ts';
 import { openDb, upsertBudgetProfile, upsertSession, upsertTokenEvent } from '../src/db.ts';
 import { removeTempDir } from '../test-support/fs.ts';
 import { startTestServer, stopTestServer, waitForTestServer } from '../test-support/server.ts';
@@ -1580,6 +1580,66 @@ test('live revalidation discards a verified page after an external commit and de
     assert.equal(corrected.totals.inputTokens, 61494);
     assert.equal(corrected.totals.cacheReadTokens, 1);
     assert.deepEqual((await read()).totals, corrected.totals);
+  } finally {
+    await stopTestServer(server.child);
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('live columns preserve session normalization and details across page and block boundaries', () => {
+  const now = new Date('2026-12-29T01:00:00.000Z');
+  const sessions = [{ source: 'Codex CLI', sessionId: 's', lastActivity: now.toISOString(), inputTokens: 1 }];
+  const preparedSessions = prepareLiveSessions(sessions, null);
+  const values = Array.from({ length: 18_000 }, (_, i) => [
+    'e' + i, 'box', 'Codex CLI', 's' + i % 300,
+    new Date(now.getTime() - Math.floor(i / 3) * 1000).toISOString(),
+    'gpt-5.3-codex', i, 1, 2, 3, 4, 'edit', 'ts'
+  ] as const);
+  const rows = priceLiveEvents(prepareLiveColumns(values), null);
+  const columns = liveColumns(null);
+  for (const fields of values) columns.push(...fields);
+  assert.equal(columns.failed, false);
+  for (const windowMinutes of [15, 35, 8640]) {
+    const since = now.getTime() - windowMinutes * 60_000;
+    assert.deepEqual(
+      buildLiveSnapshot({ now, windowMinutes, preparedSessions, packedPrefix: { window: columns.window, since } }),
+      buildLiveSnapshot({ now, windowMinutes, sessions, normalizedEvents: rows.filter(row => row.timestampMs >= since) })
+    );
+  }
+  columns.push('bad', 'box', 'Codex CLI', 's', values.at(-1)[4], 'gpt-5.3-codex', 2 ** 32, 1, 2, 3, 4, null, null);
+  assert.equal(columns.failed, true);
+});
+
+test('live keeps the first hundred tied sessions and orders run ids numerically across snapshots', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'token-work-live-order-'));
+  const dbPath = join(dir, 'usage.sqlite');
+  const db = openDb(dbPath);
+  const now = new Date(Date.now() - 60_000).toISOString();
+  const add = db.prepare(`
+    INSERT INTO collection_runs(id, device, source, status, message, collected_at)
+    VALUES (?, 'box', 'Codex CLI', 'ok', ?, ?)
+  `);
+  add.run(9, 'nine', now);
+  add.run(10, 'ten', now);
+  add.run(11, 'backfill', '2020-01-01');
+  for (let i = 0; i < 101; i++) {
+    upsertSession(db, { device: 'box', source: 'Codex CLI', sessionId: 's' + i,
+      lastActivity: now, inputTokens: i + 1, totalTokens: i + 1 });
+  }
+  const server = startTestServer({ dbPath });
+  try {
+    const port = await waitForTestServer(server, { path: '/api/source-health' });
+    for (const [message, expected] of [['ten', 5050], ['nine', 5150]] as const) {
+      for (const minutes of [15, 60, 15]) {
+        const response = await fetch('http://127.0.0.1:' + port + '/api/live?windowMinutes=' + minutes);
+        assert.equal(response.status, 200);
+        const value = await response.json();
+        assert.equal(value.latestRun.message, message);
+        assert.equal(value.totals.inputTokens, expected);
+      }
+      db.exec("BEGIN; DELETE FROM collection_runs WHERE id=10; DELETE FROM session_usage WHERE session_id='s0'; COMMIT");
+    }
   } finally {
     await stopTestServer(server.child);
     db.close();
