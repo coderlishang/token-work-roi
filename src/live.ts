@@ -1313,48 +1313,89 @@ export function liveColumns(pricingData: PricingData | null) {
     map.set(value, id);
     return id;
   };
-  const window = {
-    get length() { return count + recent.length; },
-    get latest() { return latest; },
-    get oldest() { return oldest; },
-    // 只在同一版本复用。跨版本重新读取，不能用短查询证明旧尾部仍然有效。
-    matches() { return false; },
-    visit(since: number, add: (row: LiveRows[number]) => void) {
-      let seen = 0;
-      for (const row of recent) {
-        if (row.timestampMs < since) return seen;
-        add(row);
-        seen++;
+  // 发布后分段只读。单页更正最多复制两个块，不影响仍在使用旧快照的请求。
+  type Window = NonNullable<ReturnType<typeof compactLiveWindow>>;
+  function publish(segments: typeof blocks): Window & {
+    revise: (from: number, through: number, rows: LiveRows) => Window | null;
+  } {
+    function revise(from: number, through: number, rows: LiveRows) {
+      if (segments !== blocks || recent.length !== 25 || through >= recent[24].timestampMs || !rows.length) return null;
+      let low = 0, high = count;
+      const at = (n: number) => latest - segments[Math.floor(n / blockSize)].data[n % blockSize * 7];
+      while (low < high) {
+        const mid = (low + high) >>> 1;
+        if (at(mid) > through) low = mid + 1;
+        else high = mid;
       }
-      const row = liveEvent(null, '', '', '', null, '', 0, 0, 0, 0, 0, null, null, 0);
-      for (const { data, costs } of blocks) {
-        for (let i = 0, p = 0; i < costs.length && seen < count + 25; i++, p += 7) {
-          row.timestampMs = latest - data[p];
+      const end = low + rows.length;
+      if (end > count || (end < count && at(end) >= from)) return null;
+      const next = segments.slice();
+      for (let n = low; n < end; n++) {
+        const row = rows[n - low];
+        if (row.timestampMs !== at(n)) return null;
+        const block = Math.floor(n / blockSize), i = n % blockSize, p = i * 7;
+        if (next[block] === segments[block]) {
+          next[block] = { data: segments[block].data.slice(), costs: segments[block].costs.slice() };
+        }
+        const { data, costs } = next[block];
+        const code = data[p + 1];
+        if (row.device !== names[code & 127] || row.source !== names[(code >>> 7) & 127]
+          || row.model !== names[(code >>> 14) & 127] || row.sessionId !== sessions[code >>> 21]) return null;
+        let k = p + 2;
+        for (const value of [row.inputTokens, row.outputTokens, row.cacheReadTokens, row.cacheCreationTokens, row.reasoningTokens]) {
+          if ((value >>> 0) !== value) return null;
+          data[k++] = value;
+        }
+        costs[i] = row.costUSD;
+      }
+      return publish(next);
+    }
+    const window = {
+      revise,
+      get length() { return count + recent.length; },
+      get latest() { return latest; },
+      get oldest() { return oldest; },
+      // 只接受已核实的局部修正，不能用短查询证明旧尾部仍然有效。
+      matches() { return false; },
+      visit(since: number, add: (row: LiveRows[number]) => void) {
+        let seen = 0;
+        for (const row of recent) {
           if (row.timestampMs < since) return seen;
-          const code = data[p + 1];
-          row.device = names[code & 127];
-          row.source = names[(code >>> 7) & 127];
-          row.model = names[(code >>> 14) & 127];
-          row.sessionId = sessions[code >>> 21];
-          row.inputTokens = data[p + 2];
-          row.outputTokens = data[p + 3];
-          row.cacheReadTokens = data[p + 4];
-          row.cacheCreationTokens = data[p + 5];
-          row.reasoningTokens = data[p + 6];
-          row.totalTokens = row.inputTokens + row.outputTokens + row.cacheReadTokens + row.cacheCreationTokens + row.reasoningTokens;
-          row.costUSD = costs[i];
           add(row);
           seen++;
         }
+        const row = liveEvent(null, '', '', '', null, '', 0, 0, 0, 0, 0, null, null, 0);
+        for (const { data, costs } of segments) {
+          for (let i = 0, p = 0; i < costs.length && seen < count + 25; i++, p += 7) {
+            row.timestampMs = latest - data[p];
+            if (row.timestampMs < since) return seen;
+            const code = data[p + 1];
+            row.device = names[code & 127];
+            row.source = names[(code >>> 7) & 127];
+            row.model = names[(code >>> 14) & 127];
+            row.sessionId = sessions[code >>> 21];
+            row.inputTokens = data[p + 2];
+            row.outputTokens = data[p + 3];
+            row.cacheReadTokens = data[p + 4];
+            row.cacheCreationTokens = data[p + 5];
+            row.reasoningTokens = data[p + 6];
+            row.totalTokens = row.inputTokens + row.outputTokens + row.cacheReadTokens + row.cacheCreationTokens + row.reasoningTokens;
+            row.costUSD = costs[i];
+            add(row);
+            seen++;
+          }
+        }
+        return seen;
+      },
+      read(since: number) {
+        const rows: LiveRows = [];
+        this.visit(since, row => rows.push({ ...row }));
+        return rows;
       }
-      return seen;
-    },
-    read(since: number) {
-      const rows: LiveRows = [];
-      this.visit(since, row => rows.push({ ...row }));
-      return rows;
-    }
-  };
+    };
+    return window;
+  }
+  const window = publish(blocks);
   return {
     window,
     get latest() { return latest; },

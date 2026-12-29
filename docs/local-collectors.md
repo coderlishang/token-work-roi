@@ -211,7 +211,7 @@ When event totals are ready but trust details need refreshing, the server yields
 
 实时接口只保留一份事件缓存。无预算且可分页的窗口直接按游标顺序解码，保留前 25 条完整明细。其余事件每 2,048 行一段，尾行占 36 字节，数值数组合计不超过 2 MiB。相对最新事件的毫秒差及各项用量必须能无损写入无符号 32 位整数，成本保留双精度。设备、来源和模型共用最多 128 项，会话最多 2,048 项。明细字符串最多 32,768 个 UTF-16 码元，连同字典最多 65,536 个。时间须为规范 UTC 毫秒格式。时钟回拨使最新事件落入未来、容量或格式校验失败时，按原行模式重读。行模式仍可压缩超过 10,000 条的结果或使用最多 10,000 行的弱缓存，不截断同时间戳的事件组。
 
-只有数据库版本、价目对象未变，时间范围已覆盖且没有未来事件时才跳过事件查询。同版本可弱引用最近 100 条标准化会话和采集信息。窗口、时间桶、预算、建议与新鲜度逐次计算。提交后重读，分段列不跨版本复用。
+只有数据库版本、价目对象未变，时间范围已覆盖且没有未来事件时才跳过事件查询。同版本可弱引用最近 100 条标准化会话和采集信息。窗口、时间桶、预算、建议与新鲜度逐次计算。仅采集记录变化时重读采集信息。已验证的单页更正早于窗口时，沿用已有分段列。窗口内首次修正只回读覆盖变更时间的连续区间，包含边界时间相同的全部记录。最多 128 行，校验原序、时间、设备、来源、会话和模型后最多复制两个分段。前 25 条明细、二次修正或无法核实时重新读取。
 
 Live reads select the latest 100 session row IDs before fetching details. Equal activity times retain ascending row ID order. Normalized sessions share the live weak reference. Window boundaries and budgets are recalculated on each request. The latest run is selected by time and numeric ID descending. Its ID remains usable after the weak reference is collected only while the database revision matches.
 
@@ -221,7 +221,7 @@ When expanding a compact window under the same revision and prices with no futur
 
 For paged live windows without budgets, decode in cursor order. Keep 25 complete details and store the remaining metrics in blocks of 2,048 rows at 36 bytes per row, up to 2 MiB. Timestamps must be canonical UTC milliseconds. Time differences and counts must round-trip through unsigned 32-bit integers. Costs retain double precision. Devices, sources and models share 128 entries, with 2,048 separate session entries. Detail strings are capped at 32,768 UTF-16 code units and the combined limit with dictionaries is 65,536. Invalid input, overflow or future events fall back to the row path. It retains the original compact representation or a weak reference to at most 10,000 rows without splitting ties.
 
-Skipping a read requires the same revision and pricing object, a covered lower bound and no future events. Up to 100 normalized sessions and collection metadata can be weakly referenced. Time boundaries, buckets, budgets, advice and freshness are evaluated on every request. Segmented columns are rebuilt after commits.
+Skipping a read requires the same revision and pricing object, a covered lower bound and no future events. Up to 100 normalized sessions and collection metadata can be weakly referenced. Time boundaries, buckets, budgets, advice and freshness are evaluated on every request. A verified change to collection records refreshes the latest run. Changes older than the window leave its columns intact. For a verified event leaf, the first correction outside the 25 details may replace up to two blocks after validating at most 128 rows including timestamp ties. Other changes trigger a fresh read.
 
 看板与可信度接口按设备、来源和会话 ID 查找可应用的归因建议。估算剩余未归因数量时，同一会话命中多条建议仍取排序后的第一条，建议总数按原条数统计。
 

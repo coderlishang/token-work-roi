@@ -1646,3 +1646,25 @@ test('live keeps the first hundred tied sessions and orders run ids numerically 
     await removeTempDir(dir);
   }
 });
+
+test('单页用量更正不会修改读取中的分段窗口，明细和二次修正回退', () => {
+  const columns = liveColumns(null);
+  const now = Date.parse('2026-12-29T00:00:00.000Z');
+  for (let i = 0; i < 4100; i++) {
+    columns.push(String(i), 'dev', 'src', 'session', new Date(now - i).toISOString(), 'm', 1, 0, 0, 0, 0, null, null);
+  }
+  const original = columns.window;
+  const rows = original.read(0);
+  assert.equal(original.revise(now, now, [rows[0]]), null);
+  const updates = rows.slice(2072, 2074).map(r => ({ ...r, inputTokens: 17, totalTokens: 17 }));
+  const updated = original.revise(now - 2073, now - 2072, updates);
+  assert.ok(updated);
+  assert.equal(original.read(0)[2072].inputTokens, 1);
+  assert.equal(updated.read(0)[2072].inputTokens, 17);
+  assert.equal(updated.read(0)[2073].inputTokens, 17);
+  assert.equal(updated.read(0)[2074].inputTokens, 1);
+  assert.equal(original.revise(now - 2073, now - 2072, [updates[0]]), null);
+  assert.equal(original.revise(now - 2073, now - 2072, [{ ...updates[0], model: 'other' }, updates[1]]), null);
+  assert.equal(original.revise(now - 2073, now - 2072, [{ ...updates[0], inputTokens: -1 }, updates[1]]), null);
+  assert.equal((updated as typeof original).revise(now - 2073, now - 2072, updates), null);
+});

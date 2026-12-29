@@ -684,10 +684,11 @@ async function handleApi(req, url, res) {
       // 行对象被回收后仍可复用同一快照的采集行号。时间并列时按数值主键倒序。
       const known = lastLiveRead?.revision === revision ? lastLiveRead
         : largeLiveRead?.revision === revision ? largeLiveRead : null;
-      const runId = known ? known.runId : (one(`
+      const runId = known && known.runId !== undefined ? known.runId : (one(`
         SELECT CAST(id AS TEXT) AS id FROM collection_runs
         ORDER BY collected_at DESC, collection_runs.id DESC LIMIT 1
       `)?.id as string | undefined) ?? null;
+      if (cached) cached.runId = runId;
       const metadata = cached?.metadata?.deref();
       const data = {
         preparedSessions: metadata?.preparedSessions ?? prepareLiveSessions(liveSessions(), pricingData),
@@ -1632,7 +1633,7 @@ let largeLiveRead: {
     runs: ReturnType<typeof all>;
     latestEventAt: ReturnType<typeof latestTokenEventAt>;
   }>;
-  runId: string | null;
+  runId: string | null | undefined;
   revision: string;
   pricing: Awaited<ReturnType<typeof loadPricing>>;
   since: string;
@@ -2494,6 +2495,10 @@ function prepareEventSummary() {
     if (previous && !delta.changed && lastUsageSummary?.revision === previous) {
       if (eventParts?.revision === previous) eventParts.revision = initial;
       lastUsageSummary = { revision: initial, eventRows: lastUsageSummary.eventRows, summary: null };
+      if (largeLiveRead?.revision === previous) {
+        // 采集信息在下次实时读事务中取，健康请求无需查询最新采集。
+        largeLiveRead = { ...largeLiveRead, revision: initial, runId: undefined, metadata: undefined };
+      }
       return;
     }
     // 分两级定位下一个键，避免每次从设备起点扫描已处理的来源。
@@ -2586,6 +2591,12 @@ function prepareEventSummary() {
       if (version !== databaseRevision()) continue;
       const eventRows = [...totals.values()].sort((a, b) => compare(a.source, b.source));
       eventParts = parts.length < 256 && keySize <= 65536 ? { revision: version, parts } : undefined;
+      if (reuse && largeLiveRead?.revision === previous) {
+        const cache = largeLiveRead;
+        const times = delta.changed.map(r => String(r.timestamp)).filter(t => compare(t, cache.since) >= 0).sort(compare);
+        const window = times.length ? reviseLiveWindow(cache, times[0], times.at(-1)) : cache.window;
+        if (window && databaseRevision() === version) largeLiveRead = { ...cache, revision: version, window };
+      }
       // 单个事件叶页是唯一改动，前一版已通过容量检查的其他三组结果仍然有效。
       const unchanged = reuse && lastUsageSummary?.revision === previous ? lastUsageSummary.summary : null;
       lastUsageSummary = { revision: version, eventRows, summary: unchanged ? { ...unchanged, eventRows } : null };
@@ -2618,4 +2629,26 @@ function livePage(since: string, before: string | null, slice: boolean, rows?: L
 function trustPriceStatus(model, provider, lastActivity) {
   const price = resolveOfficialPricing(model, provider, null, lastActivity || null);
   return price?.priced ? 'priced' : price?.unavailableReason ? 'unpriced' : 'unknown-model';
+}
+
+// 一并读取边界时间相同的事件，沿用原时间索引顺序，非标准时间和大区间走完整路径。
+function reviseLiveWindow(cache: NonNullable<typeof largeLiveRead>, first: string, last: string) {
+  const window = cache.window;
+  if (!('revise' in window) || typeof window.revise !== 'function') return null;
+  const from = Date.parse(first), through = Date.parse(last);
+  if (!Number.isFinite(from) || !Number.isFinite(through)
+    || new Date(from).toISOString() !== first || new Date(through).toISOString() !== last) return null;
+  const events = db.prepare(`
+    SELECT device, source, session_id, timestamp, model, input_tokens, output_tokens,
+      cache_read_tokens, cache_creation_tokens, reasoning_tokens
+    FROM token_events WHERE timestamp >= ? AND timestamp <= ?
+    ORDER BY timestamp DESC LIMIT 129
+  `).all(first, last);
+  if (events.length > 128) return null;
+  const rows: LiveRows = [];
+  for (const r of events) {
+    appendLiveEvent(rows, null, r.device, r.source, r.session_id, r.timestamp, r.model,
+      r.input_tokens, r.output_tokens, r.cache_read_tokens, r.cache_creation_tokens, r.reasoning_tokens, null, null);
+  }
+  return window.revise(from, through, priceLiveEvents(rows, cache.pricing));
 }
