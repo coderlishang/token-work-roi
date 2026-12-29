@@ -1,9 +1,10 @@
+import { buildEvidenceFlywheel } from '../src/evidence-flywheel.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { UsageRow } from '../src/client/shared/types.ts';
 import {
   applyEvidenceSuggestions,
-  buildEvidenceAutopilotPlan
+  buildEvidenceAutopilotPlan, dashboardEvidence, summarizeAutoEvidence
 } from '../src/evidence-autopilot.ts';
 import {
   openDb,
@@ -168,3 +169,64 @@ test('apply evidence suggestions writes selected auto annotations and output lin
 function sessionKey(row: UsageRow = {}) {
   return `${row.device || ''}::${row.source || ''}::${row.sessionId || ''}`;
 }
+
+test('auto evidence counts match the full plan without generating ranked queues', () => {
+  const sessions = [
+    baseSession,
+    { ...baseSession, sessionId: 'labelled', annotationSource: 'manual', taskType: '已整理' },
+    { ...baseSession, sessionId: 'output', outputType: 'commit', outputUrl: 'https://example.com/commit/1' },
+    { ...baseSession, sessionId: 'unpriced', pricingStatus: 'unpriced', projectPath: '', model: 'gpt-5.5' },
+    { ...baseSession, sessionId: 'no-tokens', inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+    { ...baseSession, sessionId: 'other', projectPath: '/other', lastActivity: '2020-06-01' }
+  ];
+  const projectAliasRules = [{ enabled: true, matchType: 'prefix', pattern: baseSession.projectPath, projectAlias: 'ROI' }];
+  for (const now of [new Date('2026-06-18T00:00:00Z'), new Date('2026-06-21T00:00:00.001Z')]) {
+    for (const rows of [[], sessions, [...sessions].reverse()]) {
+      const plan = buildEvidenceAutopilotPlan({ sessions: rows, projectAliasRules, now, period: 'all', scanGit: false });
+      const counts = summarizeAutoEvidence(rows, projectAliasRules, now);
+      const full = buildEvidenceFlywheel({ sessions: rows, evidencePlan: plan });
+      const summary = buildEvidenceFlywheel({ sessions: rows, evidencePlan: counts, includeQueues: false });
+      assert.equal(counts.canApplyCount, plan.canApplyCount);
+      assert.equal(counts.draftCount, plan.draftCount);
+      assert.equal(counts.blockedCount, plan.suggestionCount - plan.canApplyCount - plan.draftCount);
+      assert.deepEqual(summary.quality, full.quality);
+      assert.deepEqual(summary.totals, full.totals);
+      assert.equal(summary.nextAction, full.nextAction);
+      assert.equal(summary.queues, null);
+      assert.ok(full.queues);
+    }
+  }
+});
+
+test('trust decision counts agree at the 48 and 72 hour boundaries', () => {
+  const sessions = [baseSession, { ...baseSession, sessionId: 'manual', annotationSource: 'manual' },
+    { ...baseSession, sessionId: 'missing', projectPath: '', inputTokens: 75000, outputTokens: 45000 }];
+  for (const hours of [48, 72]) {
+    for (const delta of [-1, 0, 1]) {
+      const now = new Date(Date.parse(baseSession.lastActivity) + hours * 3600000 + delta);
+      const plan = buildEvidenceAutopilotPlan({ sessions, period: 'all', scanGit: false, now });
+      assert.deepEqual(summarizeAutoEvidence(sessions, [], now), {
+        canApplyCount: plan.canApplyCount, draftCount: plan.draftCount,
+        blockedCount: plan.suggestionCount - plan.canApplyCount - plan.draftCount
+      });
+    }
+  }
+});
+
+test('dashboard retains full plan totals and stable top ten when only review suggestions are materialized', () => {
+  const now = new Date('2026-06-24T01:00:00Z');
+  const sessions = Array.from({ length: 36 }, (_, i) => ({
+    ...baseSession, sessionId: 'row-' + i, projectPath: i % 2 ? '/repo/a' : '',
+    costUSD: i % 3, annotationSource: i === 0 ? 'manual' : ''
+  }));
+  for (const rows of [sessions, [...sessions].reverse(), [], sessions.filter(s => !s.projectPath)]) {
+    const plan = buildEvidenceAutopilotPlan({ sessions: rows, now, period: 'all', scanGit: false });
+    const summary = dashboardEvidence(rows, [], now);
+    const full = buildEvidenceFlywheel({ sessions: rows, evidencePlan: plan });
+    const fast = buildEvidenceFlywheel({ sessions: rows, evidencePlan: summary });
+    assert.deepEqual({ ...fast, generatedAt: full.generatedAt }, full);
+    assert.ok(summary.suggestions.every(item => !item.canApply));
+    if (rows.length) assert.equal(full.queues.confirmationDrafts.length, 10);
+    if (rows.length === sessions.length) assert.ok(plan.canApplyCount > 0);
+  }
+});

@@ -3,7 +3,7 @@ import { stdin as input, stdout as output } from 'node:process';
 import { hostname } from 'node:os';
 import { closeSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
-import { createSqliteBackup, defaultDbPath, getCollectorMeta, openDb, recordRun, repairStoredCosts, repairUsageTotals, setCollectorMeta, upsertDaily, upsertSession, upsertTokenEvent, storedCostsNeedRepair, usageTotalsNeedRepair } from './db.ts';
+import { normalizeDailyUsage, normalizeSessionUsage, createSqliteBackup, defaultDbPath, getCollectorMeta, openDb, recordRun, scopedTokenEventId, repairStoredCosts, repairUsageTotals, setCollectorMeta, upsertDaily, upsertSession, upsertTokenEvent, storedCostsNeedRepair, usageTotalsNeedRepair } from './db.ts';
 import { loadCollectorConfig } from './collector-config.ts';
 import { calculateCost, loadPricing } from './pricing.ts';
 import { canonicalModelName, localDateFromTimestamp } from './collectors/utils.ts';
@@ -64,14 +64,14 @@ async function main() {
   const fullRefreshSources = forcedFullRefreshSources();
   const includeExperimental = Boolean(args.sources || args.collectors || args.experimental);
   const collectors = collectableCollectors({ includeExperimental }).filter(({ id }) => enabled.has(id));
-  const exportPayload = {
+  const exportPayload = args.push ? {
     device,
     collectedAt,
     daily: [],
     sessions: [],
     tokenEvents: [],
     runs: []
-  };
+  } : null;
 
   let db = null;
   const summary = {
@@ -243,6 +243,13 @@ async function collectLocal({ collectors, mode, db, dbPath, pricingData, device,
   if (!collectors.length) return;
 
   const payloads = [];
+  // 大批手动刷新先核验库中成本，避免逐行复核和已解析的响应同时占用堆。
+  // 期间不持有读事务，只复用同一数据库版本下的布尔结论。
+  const costVersion = mode === 'apply' && db && collectors.some(item => item.id === 'workbuddy')
+    && (!incrementalRefresh || fullRefreshSources.has('workbuddy'))
+    ? db.prepare('PRAGMA data_version') : null;
+  const costRevision = costVersion?.get().data_version;
+  const initialRepair = costVersion && storedCostsNeedRepair(db, pricingData);
 
   for (const { id, module, label } of collectors) {
     let graphJson = {};
@@ -286,11 +293,10 @@ async function collectLocal({ collectors, mode, db, dbPath, pricingData, device,
         ? codexUnknownSessionPrefixes(db, device)
         : [];
       const storedResponse = id === 'workbuddy' && db ? db.prepare(`
-        SELECT model, input_tokens AS inputTokens, output_tokens AS outputTokens,
-          cache_read_tokens AS cacheReadTokens, cache_creation_tokens AS cacheCreationTokens,
-          reasoning_tokens AS reasoningTokens
+        SELECT model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, reasoning_tokens
         FROM token_events WHERE event_id = ? AND device = ? AND source = ?
       `) : null;
+      storedResponse?.setReturnArrays(true);
       // DeepSeek Harness reports cumulative per-session totals; stored rows are
       // summed back up so the collector can emit only the newly accrued delta.
       const storedSessionUsage = id === 'deepseek-harness' && db ? db.prepare(`
@@ -301,9 +307,18 @@ async function collectLocal({ collectors, mode, db, dbPath, pricingData, device,
       `) : null;
       const collectorOptions = {
         changedAfterMs, metadataSessionPrefixes,
+        // 定时增量运行在独立子进程，只把目录与时间戳查询移出线程池队列。
+        directMetadata: id === 'codex' && scheduled && incrementalRefresh,
+        directRead: id === 'workbuddy' && !Number.isFinite(changedAfterMs),
+        withStoredResponses: storedResponse ? (work: () => void) => runInTransaction(db, work, 'read') : undefined,
         getStoredResponse: storedResponse ? eventId => {
           const row = storedResponse.get(eventId, device, label);
-          return row ? { model: row.model, tokens: eventTokens(row) } : null;
+          if (!row) return null;
+          const [model, input, output, cacheRead, cacheWrite, reasoning] = row;
+          return { model, tokens: {
+            input: Number(input || 0), output: Number(output || 0), cacheRead: Number(cacheRead || 0),
+            cacheWrite: Number(cacheWrite || 0), reasoning: Number(reasoning ?? 0)
+          } };
         } : undefined,
         getStoredSessionEvents: storedSessionUsage ? sessionId => {
           return storedSessionUsage.all(device, label, sessionId).map(row => ({
@@ -350,9 +365,11 @@ async function collectLocal({ collectors, mode, db, dbPath, pricingData, device,
     addCoverageReconciliation(sourceSummary, dailyRows, sessionRows, eventRows);
     addSummary(summary, sourceSummary);
 
-    for (const row of dailyRows) exportPayload.daily.push(row);
-    for (const row of sessionRows) exportPayload.sessions.push(row);
-    for (const row of eventRows) exportPayload.tokenEvents.push(row);
+    if (exportPayload) {
+      for (const row of dailyRows) exportPayload.daily.push(row);
+      for (const row of sessionRows) exportPayload.sessions.push(row);
+      for (const row of eventRows) exportPayload.tokenEvents.push(row);
+    }
 
     payloads.push({
       type: 'data', device, source: label, sourceSummary, label, module,
@@ -368,8 +385,12 @@ async function collectLocal({ collectors, mode, db, dbPath, pricingData, device,
     throw new Error(`Coverage gate blocked collection apply: ${fatal.map(source => `${source.id}:${source.coverageRisk}`).join(', ')}`);
   }
 
+  let unchangedZcode: number | null = null;
+  let batchRefresh = false;
   const needsStoredUsageRepair = mode === 'apply' && db && usageTotalsNeedRepair(db);
-  const needsStoredCostsRepair = mode === 'apply' && db && storedCostsNeedRepair(db, pricingData);
+  const needsStoredCostsRepair = mode === 'apply' && db && (
+    costVersion && costVersion.get().data_version === costRevision ? initialRepair : storedCostsNeedRepair(db, pricingData)
+  );
   const needsCodexAccountingUpgrade = mode === 'apply' && db
     && payloads.some(payload => payload.type === 'data' && payload.sourceSummary.id === 'codex')
     && codexAccountingUpgradeNeeded(db);
@@ -383,21 +404,48 @@ async function collectLocal({ collectors, mode, db, dbPath, pricingData, device,
       && payload.sourceSummary.id === 'codex'
       && (codexSourceMigrationWouldChange(db, payload)
         || (!payload.incremental && hasOrphanedUnknownCodexSessions(db, payload.device))));
-    const deletesStoredUsage = storedUsageWouldBeDeleted(db, payloads);
-    const rebuildsEventUsage = payloads.some(payload =>
-      workBuddyLegacyEventCopies(db, payload).length > 0
-      || workBuddyEventModelsWouldChange(db, payload)
-      || codeBuddyEventModelsWouldChange(db, payload)
-    );
-    const protectedMutation = needsStoredUsageRepair
-      || needsStoredCostsRepair
-      || (needsCodexAccountingUpgrade && codexAccountingUpgradeChangesUsage(db))
-      || hasClaudePlaceholders
-      || hasCodexMigration || deletesStoredUsage || rebuildsEventUsage;
-    const shouldBackup = protectedMutation || tokenUsageWouldChange(db, payloads);
+    // 手动采集只要用量变化就立即备份。定时采集先排除修复和删除，才可按间隔备份。
+    // 同一快照内只检查一次旧事件和会话，写事务仍独立核实实际变更。
+    let immediateBackup;
+    let shouldBackup;
+    db.exec('BEGIN');
+    try {
+      immediateBackup = needsStoredUsageRepair
+        || needsStoredCostsRepair
+        || (needsCodexAccountingUpgrade && codexAccountingUpgradeChangesUsage(db))
+        || hasClaudePlaceholders
+        || hasCodexMigration
+        || (!scheduled && tokenUsageWouldChange(db, payloads))
+        || storedUsageWouldBeDeleted(db, payloads)
+        || payloads.some(payload =>
+          workBuddyLegacyEventCopies(db, payload).length > 0
+          || workBuddyEventModelsWouldChange(db, payload)
+          || codeBuddyEventModelsWouldChange(db, payload)
+        );
+      shouldBackup = immediateBackup || (scheduled && tokenUsageWouldChange(db, payloads));
+      // ZCode 目录表即使没有新事件也提供零用量行。按重建后的结果判断，避免把占位行当作清零。
+      const manualWorkBuddy = !scheduled && fullRefreshSources.has('workbuddy')
+        && payloads.some(p => p.type === 'data' && p.sourceSummary.id === 'workbuddy' && p.eventRows.length);
+      if (incrementalRefresh && shouldBackup && !needsCodexAccountingUpgrade
+        && !needsStoredUsageRepair && !needsStoredCostsRepair && !hasCodexMigration
+        && (scheduled ? !immediateBackup : manualWorkBuddy)
+        && payloads.every(p => p.type === 'data' && (
+          (manualWorkBuddy && p.sourceSummary.id === 'workbuddy')
+          || (!p.eventRows.length && !p.dailyRows.length && (p.sourceSummary.id === 'zcode' || !p.sessionRows.length))
+        ))) {
+        const zcode = payloads.find(p => p.sourceSummary.id === 'zcode');
+        if (zcode?.sessionRows.length && unchangedZcodeUsage(db, zcode, pricingData)) {
+          unchangedZcode = db.prepare('PRAGMA data_version').get().data_version;
+          if (scheduled) shouldBackup = false;
+          else batchRefresh = true;
+        }
+      }
+    } finally {
+      db.exec('ROLLBACK');
+    }
     summary.backup = shouldBackup
       ? createSqliteBackup(db, dbPath, scheduled
-          ? protectedMutation
+          ? immediateBackup
             ? { reason: 'scheduled-collect-repair' }
             : { reason: 'scheduled-collect', minimumIntervalMs: SCHEDULED_BACKUP_INTERVAL_MS }
           : { reason: 'collect' })
@@ -421,9 +469,6 @@ async function collectLocal({ collectors, mode, db, dbPath, pricingData, device,
         });
       }
     }
-    for (const payload of payloads) {
-      if (payload.type !== 'error') mergeHistoricalEventUsage(db, payload, pricingData);
-    }
   }
 
   if (needsStoredUsageRepair) {
@@ -433,8 +478,19 @@ async function collectLocal({ collectors, mode, db, dbPath, pricingData, device,
     runInTransaction(db, () => repairStoredCosts(db, pricingData));
   }
 
-  for (const payload of payloads) {
-    if (mode === 'apply') {
+  if (mode !== 'apply') return;
+  // 只有 WorkBuddy 有新行，其他来源仅刷新采集记录时，一次发布，避免读者聚合过渡版本。
+  // 先完成所有文件读取、备份和目录核对。抢锁前发生过外部提交就恢复逐来源事务。
+  if (batchRefresh) {
+    db.exec('BEGIN IMMEDIATE');
+    if (db.prepare('PRAGMA data_version').get().data_version !== unchangedZcode) {
+      db.exec('ROLLBACK');
+      batchRefresh = false;
+      unchangedZcode = null;
+    }
+  }
+  try {
+    for (const payload of payloads) {
       if (payload.type === 'error') {
         const run = runRecord({
           device,
@@ -445,10 +501,10 @@ async function collectLocal({ collectors, mode, db, dbPath, pricingData, device,
           module: payload.module
         });
         recordCollectionRun(db, run, scheduled);
-        exportPayload.runs.push(run);
+        exportPayload?.runs.push(run);
         continue;
       }
-      const { sourceSummary, label, module, dailyRows, sessionRows, eventRows } = payload;
+      const { sourceSummary, label, module, eventRows } = payload;
       const run = runRecord({
         device,
         label,
@@ -457,11 +513,50 @@ async function collectLocal({ collectors, mode, db, dbPath, pricingData, device,
         collectedAt,
         module
       });
+      if (scheduled && unchangedZcode !== null && sourceSummary.id === 'zcode') {
+        // 写锁内复核。其他连接提交后不能沿用旧结论，先结束事务再按原策略备份、重建。
+        let recorded = false;
+        runInTransaction(db, () => {
+          if (db.prepare('PRAGMA data_version').get().data_version !== unchangedZcode) return;
+          recordCollectionRun(db, run, scheduled);
+          recorded = true;
+        });
+        if (recorded) {
+          exportPayload?.runs.push(run);
+          continue;
+        }
+        summary.backup = createSqliteBackup(db, dbPath, {
+          reason: 'scheduled-collect', minimumIntervalMs: SCHEDULED_BACKUP_INTERVAL_MS
+        });
+      }
       runInTransaction(db, () => {
+        if (batchRefresh && sourceSummary.id === 'zcode') {
+          recordCollectionRun(db, run, scheduled);
+          return;
+        }
         const removedWorkBuddyEvents = removeWorkBuddyLegacyEventCopies(db, payload);
         const rebuildWorkBuddy = removedWorkBuddyEvents > 0 || workBuddyEventModelsWouldChange(db, payload);
         const rebuildCodeBuddy = codeBuddyEventModelsWouldChange(db, payload);
+        // 同一份 Codex 日志可能在多台设备上出现。历史排除、旧 ID 清理和写入须使用同一归属。
+        if (sourceSummary.id === 'codex' && payload.incremental && eventRows.length) {
+          const owned = db.prepare('SELECT 1 FROM token_events WHERE event_id = ? AND device = ? AND source = ?');
+          for (const [index, row] of eventRows.entries()) {
+            const scoped = scopedTokenEventId(row);
+            const eventId = owned.get(scoped, row.device, row.source) ? scoped : row.eventId;
+            const legacyEventIds = row.legacyEventIds.map(id => {
+              const old = scopedTokenEventId({ eventId: id, device: row.device, source: row.source });
+              return owned.get(old, row.device, row.source) ? old : id;
+            });
+            // 导出仍保留日志原始 ID，只有本地事务使用数据库中的 ID。
+            if (eventId !== row.eventId || legacyEventIds.some((id, i) => id !== row.legacyEventIds[i])) {
+              eventRows[index] = { ...row, eventId, legacyEventIds };
+            }
+          }
+        }
         applyEventReconciliation(db, payload);
+        // WorkBuddy 迁移后会从已写入事件重建全来源。保留本批会话的项目路径，省去即将被覆盖的历史合并。
+        if (!rebuildWorkBuddy) mergeHistoricalEventUsage(db, payload, pricingData);
+        const { dailyRows, sessionRows } = payload;
         if (sourceSummary.id === 'deepseek-harness' || sourceSummary.id === 'zcode') {
           // 清理历史遗留的合成会话行（delta 计费修复、ZCode 工作区聚合），会话以事件原始 session_id 为准。
           // 带批注/产出/工作项关联的会话行保留：会话列表按会话行左连接批注，删行会让用户数据从界面消失。
@@ -479,7 +574,7 @@ async function collectLocal({ collectors, mode, db, dbPath, pricingData, device,
                 WHERE w.device = session.device AND w.source = session.source AND w.session_id = session.session_id)
           `).run(device, label, device, label);
         }
-        dailyRows.forEach(row => upsertDaily(db, row));
+        if (!rebuildWorkBuddy) dailyRows.forEach(row => upsertDaily(db, row));
         sessionRows.forEach(row => upsertSession(db, row));
         const deleteLegacyEvent = db.prepare(`
           DELETE FROM token_events
@@ -499,9 +594,13 @@ async function collectLocal({ collectors, mode, db, dbPath, pricingData, device,
           && sourceSummary.candidateFiles > 0) {
           db.exec(`PRAGMA user_version = ${CODEX_ACCOUNTING_VERSION}`);
         }
-      });
-      exportPayload.runs.push(run);
+      }, batchRefresh ? 'source' : 'write');
+      exportPayload?.runs.push(run);
     }
+    if (batchRefresh) db.exec('COMMIT');
+  } catch (error) {
+    if (batchRefresh && db.isTransaction) db.exec('ROLLBACK');
+    throw error;
   }
 }
 
@@ -620,14 +719,24 @@ function storedUsageWouldBeDeleted(db, payloads) {
 function workBuddyLegacyEventCopies(db, payload) {
   if (payload.type !== 'data' || payload.sourceSummary.id !== 'workbuddy') return [];
 
-  const expectedByFingerprint = new Map();
+  // 单个时间戳通常只有一个响应。只在同一时刻出现多条时按完整用量分组。
+  const byTime = new Map();
   for (const row of payload.eventRows) {
-    const fingerprint = workBuddyEventFingerprint(row);
-    const expected = expectedByFingerprint.get(fingerprint) || new Set();
-    expected.add(row.eventId);
-    expectedByFingerprint.set(fingerprint, expected);
+    const previous = byTime.get(row.timestamp);
+    if (!previous) {
+      byTime.set(row.timestamp, row);
+      continue;
+    }
+    const group = previous instanceof Map ? previous : new Map([
+      [workBuddyEventFingerprint(previous), new Set([previous.eventId])]
+    ]);
+    const key = workBuddyEventFingerprint(row);
+    const ids = group.get(key);
+    if (ids) ids.add(row.eventId);
+    else group.set(key, new Set([row.eventId]));
+    byTime.set(row.timestamp, group);
   }
-  if (!expectedByFingerprint.size) return [];
+  if (!byTime.size) return [];
 
   const legacyRows = db.prepare(`
     SELECT event_id AS eventId, timestamp,
@@ -638,12 +747,24 @@ function workBuddyLegacyEventCopies(db, payload) {
     WHERE device = ? AND source = ?
       AND event_id LIKE 'workbuddy:%'
       AND session_id NOT GLOB 'workbuddy:trace_*'
-  `).all(payload.device, payload.label);
-
-  return legacyRows
-    .filter(row => expectedByFingerprint.has(workBuddyEventFingerprint(row)))
-    .filter(row => !expectedByFingerprint.get(workBuddyEventFingerprint(row)).has(row.eventId))
-    .map(row => row.eventId);
+  `);
+  legacyRows.setReturnArrays(true);
+  const copies = [];
+  for (const [eventId, timestamp, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, reasoningTokens]
+    of legacyRows.iterate(payload.device, payload.label)) {
+    const expected = byTime.get(timestamp);
+    if (!expected || eventId === expected.eventId) continue;
+    const key = workBuddyEventFingerprint({
+      timestamp, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, reasoningTokens
+    });
+    if (expected instanceof Map) {
+      const ids = expected.get(key);
+      if (ids && !ids.has(eventId)) copies.push(eventId);
+    } else if (key === workBuddyEventFingerprint(expected)) {
+      copies.push(eventId);
+    }
+  }
+  return copies;
 }
 
 function workBuddyEventModelsWouldChange(db, payload) {
@@ -747,15 +868,20 @@ function rebuildNativeEventUsage(db, payload, pricingData) {
   `).run(payload.device, source);
   const sessions = new Map();
   for (const row of sessionRows) {
-    const model = latestModel.get(payload.device, source, row.sessionId)?.model || '';
     const tokens = eventTokens(row);
     const session = sessions.get(row.sessionId) || usageRow({
       device: payload.device, source, sessionId: row.sessionId,
-      lastActivity: row.lastActivity, projectPath: null, model
+      lastActivity: row.lastActivity, projectPath: null, model: row.model || ''
     });
     // 会话按日期分组累计成本，跨价格变更日的会话也能按当天价复现
     addUsage(session, tokens, calculateCost(row.model, tokens, pricingData, null, row.usageDate));
-    if (row.lastActivity > session.lastActivity) session.lastActivity = row.lastActivity;
+    // 分组已经给出各模型的最后时间，只有同一时刻出现不同模型才需要按事件 ID 决胜。
+    if (row.lastActivity > session.lastActivity) {
+      session.lastActivity = row.lastActivity;
+      session.model = row.model || '';
+    } else if (row.lastActivity === session.lastActivity && row.model !== session.model) {
+      session.model = latestModel.get(payload.device, source, row.sessionId)?.model || '';
+    }
     sessions.set(row.sessionId, session);
   }
   for (const session of sessions.values()) upsertSession(db, session);
@@ -866,7 +992,7 @@ function removeClaudeSyntheticPlaceholders(db, payload) {
   });
 }
 
-function tokenUsageWouldChange(db, payloads) {
+function tokenUsageWouldChange(db, payloads, exact = false) {
   const matchingDaily = db.prepare(`
     SELECT 1
     FROM daily_usage
@@ -880,7 +1006,7 @@ function tokenUsageWouldChange(db, payloads) {
     SELECT 1
     FROM session_usage
     WHERE device = ? AND source = ? AND session_id = ?
-      AND last_activity IS COALESCE(?, last_activity)
+      AND last_activity IS ${exact ? '?' : 'COALESCE(?, last_activity)'}
       AND project_path IS COALESCE(?, project_path)
       AND model = CASE WHEN ? != '' THEN ? ELSE model END
       AND input_tokens = ? AND output_tokens = ?
@@ -897,19 +1023,8 @@ function tokenUsageWouldChange(db, payloads) {
       AND tool_category IS ? AND file_extension IS ? AND repo_path_hash IS ? AND privacy_level = ?
     LIMIT 1
   `);
-  const legacyEvent = db.prepare(`
-    SELECT 1 FROM token_events
-    WHERE event_id = ? AND device = ? AND source = ?
-  `);
   for (const payload of payloads) {
     if (payload.type === 'error') continue;
-    for (const source of payloadSources(payload)) {
-      const reconciliationPlan = eventReconciliationPlan(db, payload, source);
-      if (
-        reconciliationPlan.prefixes.length > 0 ||
-        reconciliationPlan.replaceManagedEvents
-      ) return true;
-    }
     for (const row of payload.dailyRows) {
       if (!matchingDaily.get(
         row.device, row.source, row.usageDate, row.model,
@@ -925,7 +1040,6 @@ function tokenUsageWouldChange(db, payloads) {
       )) return true;
     }
     for (const row of payload.eventRows) {
-      if (row.legacyEventIds.some(eventId => legacyEvent.get(eventId, row.device, row.source))) return true;
       if (!matchingEvent.get(
         row.eventId, row.device, row.source, row.sessionId, row.timestamp, row.model,
         row.inputTokens, row.outputTokens, row.cacheReadTokens,
@@ -1222,6 +1336,8 @@ function subtractUsage(row, classified, currentCostUSD) {
   ]) {
     remaining[field] = Math.max(0, Number(row[field] || 0) - Number(classified[field] || 0));
   }
+  // 所有用量已随事件迁移时，历史合并会重新计价，不能再追加一条只有成本的日记录。
+  if (hasUsage(classified) && !hasUsage(remaining)) return remaining;
   remaining.costUSD = Math.max(0, Number(row.costUSD || 0) - Number(currentCostUSD || 0));
   return remaining;
 }
@@ -1343,10 +1459,24 @@ function eventReconciliationPlan(db, payload, source) {
 
   const eventRows = payload.eventRows.filter(row => row.source === source);
   const device = payload.device;
+  // LIKE 只能定位到来源。多个前缀共用会话清单，先按原转义规则匹配，再走三列等值索引。
+  // 只在本次计划内复用，避免迁移或其他写入后拿到旧会话。过大时退回原查询。
+  const sessionIds = prefixes.length + managedEventSessionPrefixes.length > 1
+    ? db.prepare(`
+        SELECT json_group_array(session_id) AS ids FROM (
+          SELECT DISTINCT session_id FROM token_events
+          WHERE device = ? AND source = ? LIMIT 4097
+        ) HAVING COUNT(*) <= 4096
+      `).get(device, source)?.ids
+    : null;
+  const prefixCondition = sessionIds
+    ? `session_id IN (SELECT value FROM json_each(?) WHERE value LIKE ? ESCAPE '\\')`
+    : `session_id LIKE ? ESCAPE '\\'`;
+  const prefixArgs = sessionIds ? [sessionIds] : [];
   const selectEvents = db.prepare(`
     SELECT event_id AS eventId, date(timestamp, '+8 hours') AS usageDate
     FROM token_events
-    WHERE device = ? AND source = ? AND session_id LIKE ? ESCAPE '\\'
+    WHERE device = ? AND source = ? AND ${prefixCondition}
   `);
   const selectNonZeroSessions = db.prepare(`
     SELECT session_id AS sessionId
@@ -1369,23 +1499,15 @@ function eventReconciliationPlan(db, payload, source) {
       .filter(row => row.eventId.startsWith(managedEventIdPrefix)
         && (exact ? row.sessionId === sessionId : row.sessionId.startsWith(sessionId)))
       .map(row => row.eventId));
-    const managedRows = db.prepare(exact ? `
+    const managedRows = db.prepare(`
       SELECT event_id AS eventId, date(timestamp, '+8 hours') AS usageDate
       FROM token_events
       WHERE device = ? AND source = ?
         AND event_id LIKE ? ESCAPE '\\'
-        AND session_id = ?
-    ` : `
-      SELECT event_id AS eventId, date(timestamp, '+8 hours') AS usageDate
-      FROM token_events
-      WHERE device = ? AND source = ?
-        AND event_id LIKE ? ESCAPE '\\'
-        AND session_id LIKE ? ESCAPE '\\'
+        AND ${exact ? 'session_id = ?' : prefixCondition}
     `).all(
-      device,
-      source,
-      sqlLikePrefix(managedEventIdPrefix),
-      exact ? sessionId : sqlLikePrefix(sessionId)
+      device, source, sqlLikePrefix(managedEventIdPrefix),
+      ...(exact ? [] : prefixArgs), exact ? sessionId : sqlLikePrefix(sessionId)
     );
     if (managedRows.some(row => !expectedIds.has(row.eventId))) {
       replaceManagedEvents = true;
@@ -1400,7 +1522,7 @@ function eventReconciliationPlan(db, payload, source) {
     const expectedIds = new Set(eventRows
       .filter(row => row.sessionId.startsWith(prefix))
       .map(row => row.eventId));
-    const existing = selectEvents.all(device, source, sqlLikePrefix(prefix));
+    const existing = selectEvents.all(device, source, ...prefixArgs, sqlLikePrefix(prefix));
     if (!existing.some(row => !expectedIds.has(row.eventId))) continue;
     stalePrefixes.push(prefix);
     for (const row of existing) {
@@ -1423,14 +1545,7 @@ function eventReconciliationPlan(db, payload, source) {
 }
 
 function mergeHistoricalEventUsage(db, payload, pricingData) {
-  const sources = payload.sourceSummary.id === 'codex'
-    ? [...new Set([
-        ...payloadSources(payload),
-        UNKNOWN_CODEX_SOURCE,
-        ...(payload.reconciliation?.sessionSourcePrefixes || []).map(item => item.source)
-      ])]
-    : payloadSources(payload);
-  for (const source of sources) {
+  for (const source of payloadSources(payload)) {
     // Delta 计费采集器的 daily/session 必须由全部存储事件重建，不能只用本次增量；
     // ZCode 同理按事件重建会话行，增量扫描只覆盖变更文件，工作区聚合无法对齐事件。
     if (['deepseek-harness', 'zcode'].includes(payload.sourceSummary.id)
@@ -1443,12 +1558,16 @@ function mergeHistoricalEventUsage(db, payload, pricingData) {
 }
 
 function refreshedEventIds(payload, source) {
-  return JSON.stringify(payload.eventRows
-    .filter(row => row.source === source)
-    .flatMap(row => [row.eventId, ...row.legacyEventIds]));
+  const ids = [];
+  for (const row of payload.eventRows) {
+    if (row.source !== source) continue;
+    ids.push(row.eventId);
+    for (const legacyId of row.legacyEventIds) ids.push(legacyId);
+  }
+  return JSON.stringify(ids);
 }
 
-function rebuildIncrementalEventUsage(db, payload, source, pricingData) {
+function rebuildIncrementalEventUsage(db, payload, source, pricingData, preview = false) {
   const eventIdPrefix = normalizedReconciliationPrefix(payload.reconciliation?.managedEventIdPrefix);
   if (!eventIdPrefix) return;
   const currentPrefixes = normalizedEventSessionPrefixes({
@@ -1459,8 +1578,8 @@ function rebuildIncrementalEventUsage(db, payload, source, pricingData) {
   const isCurrentSession = sessionId => currentPrefixes.some(prefix => sessionId.startsWith(prefix))
     || currentSessionIds.includes(sessionId);
 
-  const historicalRows = db.prepare(`
-    SELECT session_id AS sessionId, date(timestamp, '+8 hours') AS usageDate,
+  const aggregate = (singleSession: boolean) => `
+    SELECT ${singleSession ? '?' : 'session_id'} AS sessionId, date(timestamp, '+8 hours') AS usageDate,
       model, MAX(timestamp) AS lastActivity,
       COALESCE(SUM(input_tokens), 0) AS inputTokens,
       COALESCE(SUM(output_tokens), 0) AS outputTokens,
@@ -1468,11 +1587,45 @@ function rebuildIncrementalEventUsage(db, payload, source, pricingData) {
       COALESCE(SUM(cache_creation_tokens), 0) AS cacheCreationTokens,
       COALESCE(SUM(reasoning_tokens), 0) AS reasoningOutputTokens
     FROM token_events
-    WHERE device = ? AND source = ? AND event_id LIKE ? ESCAPE '\\'
-      AND event_id NOT IN (SELECT value FROM json_each(?))
-    GROUP BY session_id, usageDate, model
-  `).all(payload.device, source, sqlLikePrefix(eventIdPrefix), refreshedEventIds(payload, source))
-    .filter(row => !replacesChangedSessions || !isCurrentSession(row.sessionId));
+    WHERE device = ? AND source = ? AND event_id LIKE ? ESCAPE '\\'`;
+  const exclude = 'AND event_id NOT IN (SELECT value FROM json_each(?))';
+  const args = [payload.device, source, sqlLikePrefix(eventIdPrefix)];
+  const ids = refreshedEventIds(payload, source);
+  // 小批更新按会话走已有索引，排序只涉及单个会话。大批重扫保留整来源聚合。
+  const storedSessions = ids.length <= 128 * 1024
+    ? db.prepare(`
+        SELECT DISTINCT session_id AS id FROM token_events
+        WHERE device = ? AND source = ? ORDER BY session_id LIMIT 4097
+      `).all(payload.device, source)
+    : null;
+  let historicalRows;
+  if (storedSessions && storedSessions.length <= 4096) {
+    // 事件可能迁移会话，排除集合按库中的旧归属划分，包含旧版事件 ID。
+    const removed = new Map<string, string[]>();
+    if (ids !== '[]') {
+      const rows = db.prepare(`
+        SELECT session_id AS sessionId, event_id AS id FROM token_events
+        WHERE event_id IN (SELECT value FROM json_each(?)) AND device = ? AND source = ?
+      `).iterate(ids, payload.device, source);
+      for (const { sessionId, id } of rows) {
+        const groupIds = removed.get(sessionId) || [];
+        groupIds.push(id);
+        removed.set(sessionId, groupIds);
+      }
+    }
+    // 已限定单个会话，排序键只需日期和模型。会话 ID 由绑定参数返回，避免随每条事件参与排序。
+    const bySession = `${aggregate(true)} AND session_id = ?`;
+    const stored = db.prepare(`${bySession} GROUP BY usageDate, model`);
+    const filtered = db.prepare(`${bySession} ${exclude} GROUP BY usageDate, model`);
+    historicalRows = storedSessions.flatMap(({ id }) => {
+      if (replacesChangedSessions && isCurrentSession(id)) return [];
+      const replaced = removed.get(id);
+      return replaced ? filtered.all(id, ...args, id, JSON.stringify(replaced)) : stored.all(id, ...args, id);
+    });
+  } else {
+    historicalRows = db.prepare(`${aggregate(false)} ${exclude} GROUP BY session_id, usageDate, model`).all(...args, ids)
+      .filter(row => !replacesChangedSessions || !isCurrentSession(row.sessionId));
+  }
   const projectPaths = new Map(payload.sessionRows
     .filter(row => row.source === source)
     .map(row => [row.sessionId, row.projectPath || null]));
@@ -1487,7 +1640,8 @@ function rebuildIncrementalEventUsage(db, payload, source, pricingData) {
       device: payload.device, source, sessionId,
       lastActivity: lastActivity || null, projectPath, model: model || ''
     });
-    addUsage(session, tokens, calculateCost(model || '', tokens, pricingData, null, usageDate));
+    const cost = calculateCost(model || '', tokens, pricingData, null, usageDate);
+    addUsage(session, tokens, cost);
     if (lastActivity && (!session.lastActivity || lastActivity > session.lastActivity)) {
       session.lastActivity = lastActivity;
       session.model = model || '';
@@ -1498,7 +1652,7 @@ function rebuildIncrementalEventUsage(db, payload, source, pricingData) {
     const day = days.get(dayKey) || usageRow({
       device: payload.device, source, usageDate: usageDate || 'unknown', model: model || ''
     });
-    addUsage(day, tokens, calculateCost(model || '', tokens, pricingData, null, usageDate));
+    addUsage(day, tokens, cost);
     days.set(dayKey, day);
   };
 
@@ -1531,6 +1685,7 @@ function rebuildIncrementalEventUsage(db, payload, source, pricingData) {
     WHERE device = ? AND source = ?
   `).all(payload.device, source)
     .filter(row => !recomputedDailyKeys.has(`${row.usageDate} ${row.model}`));
+  if (preview && staleDailyRows.length) return false;
   if (staleDailyRows.length) {
     const deleteStaleDaily = db.prepare(`
       DELETE FROM daily_usage
@@ -1551,6 +1706,7 @@ function rebuildIncrementalEventUsage(db, payload, source, pricingData) {
     ...payload.sessionRows.filter(row => row.source !== source),
     ...sessions.values()
   ];
+  return true;
 }
 
 function mergeHistoricalEventUsageForSource(db, payload, source, pricingData) {
@@ -1595,6 +1751,15 @@ function mergeHistoricalEventUsageForSource(db, payload, source, pricingData) {
     });
     addUsage(day, tokens, calculateCost(row.model || '', tokens, pricingData, null, row.usageDate));
     days.set(dayKey, day);
+  }
+  // 未读完整的分支可能同时有本次用量和保留的历史。相同会话只能写一行。
+  for (const current of payload.sessionRows) {
+    if (current.source !== source) continue;
+    const historical = sessions.get(current.sessionId);
+    if (!historical) continue;
+    addUsage(current, eventTokens(historical), historical.costUSD);
+    if (historical.lastActivity > current.lastActivity) current.lastActivity = historical.lastActivity;
+    sessions.delete(current.sessionId);
   }
   for (const session of sessions.values()) payload.sessionRows.push(session);
 
@@ -1709,7 +1874,12 @@ function payloadSources(payload) {
   return [...new Set([
     ...payload.dailyRows.map(row => row.source),
     ...payload.sessionRows.map(row => row.source),
-    ...payload.eventRows.map(row => row.source)
+    ...payload.eventRows.map(row => row.source),
+    // 纯回放分支可能没有任何新行，仍要按元数据中的客户端核对旧事件。
+    ...(payload.sourceSummary.id === 'codex' ? [
+      UNKNOWN_CODEX_SOURCE,
+      ...(payload.reconciliation?.sessionSourcePrefixes || []).map(item => item.source)
+    ] : [])
   ].filter(Boolean))];
 }
 
@@ -1844,8 +2014,20 @@ function enabledCollectors(args) {
   return enabledCollectorIds({ includeExperimental: Boolean(args.experimental) });
 }
 
-function runInTransaction(database, work) {
-  database.exec('BEGIN');
+function runInTransaction(database, work, mode: 'read' | 'write' | 'source' = 'write') {
+  if (mode === 'source') {
+    // 单个来源失败时只撤销该来源。此前已完成的来源仍按原约定提交。
+    database.exec('SAVEPOINT collector_source');
+    try {
+      work();
+      database.exec('RELEASE collector_source');
+    } catch (error) {
+      if (database.isTransaction) database.exec('ROLLBACK TO collector_source; COMMIT');
+      throw error;
+    }
+    return;
+  }
+  database.exec(mode === 'read' ? 'BEGIN' : 'BEGIN IMMEDIATE');
   try {
     work();
     database.exec('COMMIT');
@@ -1947,8 +2129,9 @@ function normalizeTokenEventRows(events, deviceName, collectedAt) {
       repoPathHash: event.repoPathHash ?? event.repo_path_hash ?? null,
       privacyLevel: event.privacyLevel ?? event.privacy_level ?? 'safe',
       eventId,
-      legacyEventIds: [...new Set(Array.isArray(event.legacyEventIds) ? event.legacyEventIds : [])]
-        .filter(candidate => typeof candidate === 'string' && candidate && candidate !== eventId)
+      legacyEventIds: Array.isArray(event.legacyEventIds) && event.legacyEventIds.length
+        ? [...new Set(event.legacyEventIds)].filter(id => typeof id === 'string' && id && id !== eventId)
+        : []
     };
   });
 }
@@ -2082,8 +2265,23 @@ function addCoverageReconciliation(sourceSummary, dailyRows, sessionRows, eventR
   const dailyTotalTokens = sumDailyTokens(dailyRows);
   const sessionTotalTokens = sumSessionTokens(sessionRows);
   const eventTotalTokens = sumEventTokens(eventRows);
-  const firstEventTimestamp = firstTimestamp(eventRows.map(row => row.timestamp));
-  const lastEventTimestamp = lastTimestamp(eventRows.map(row => row.timestamp));
+  // 只解析一次时间，保留相同时间首次出现的原始写法。
+  let firstEventTimestamp = null;
+  let lastEventTimestamp = null;
+  let firstMs = Infinity;
+  let lastMs = -Infinity;
+  for (const { timestamp } of eventRows) {
+    if (typeof timestamp !== 'string') continue;
+    const ms = Date.parse(timestamp);
+    if (ms < firstMs) {
+      firstMs = ms;
+      firstEventTimestamp = timestamp;
+    }
+    if (ms > lastMs) {
+      lastMs = ms;
+      lastEventTimestamp = timestamp;
+    }
+  }
   sourceSummary.dailyTotalTokens = dailyTotalTokens;
   sourceSummary.sessionTotalTokens = sessionTotalTokens;
   sourceSummary.eventTotalTokens = eventTotalTokens;
@@ -2179,14 +2377,6 @@ function safeTimestamp(value) {
   return Number.isFinite(time) ? value : null;
 }
 
-function firstTimestamp(values) {
-  return values.reduce((best, value) => earlierTimestamp(best, value), null);
-}
-
-function lastTimestamp(values) {
-  return values.reduce((best, value) => laterTimestamp(best, value), null);
-}
-
 function earlierTimestamp(left, right) {
   const safeRight = safeTimestamp(right);
   if (!safeRight) return safeTimestamp(left);
@@ -2270,4 +2460,25 @@ async function pushPayload(url, payload, token) {
     throw new Error(`Push failed: HTTP ${response.status} ${await response.text()}`);
   }
   console.log(`[push] ${url}`);
+}
+
+// 只预演目录增量。多余的会话（含受保护的批注行）、旧日期、非标准键都交回原写入流程。
+function unchangedZcodeUsage(db, payload, pricingData) {
+  const { device, label } = payload;
+  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'trigger' LIMIT 1").get()) return false;
+  const next = { ...payload };
+  if (!rebuildIncrementalEventUsage(db, next, label, pricingData, true)) return false;
+  const count = db.prepare('SELECT COUNT(*) AS n FROM session_usage WHERE device = ? AND source = ?');
+  if (count.get(device, label).n !== next.sessionRows.length) return false;
+  if (next.dailyRows.some(row => {
+    const normalized = normalizeDailyUsage(row);
+    return normalized.device !== device || normalized.source !== label
+      || normalized.usageDate !== row.usageDate || normalized.model !== row.model;
+  })) return false;
+  const sessions = next.sessionRows.map(normalizeSessionUsage);
+  if (sessions.some((row, i) => row.sessionId !== next.sessionRows[i].sessionId)) return false;
+  next.sessionRows = sessions;
+  if (next.sessionRows.some(row => (!row.lastActivity && !row.projectPath) || !row.model || row.device !== device || row.source !== label)
+    || new Set(next.sessionRows.map(row => row.sessionId)).size !== next.sessionRows.length) return false;
+  return !tokenUsageWouldChange(db, [next], true);
 }

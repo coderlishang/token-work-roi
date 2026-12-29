@@ -1,14 +1,16 @@
 import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
-import { timingSafeEqual } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
+import { setImmediate as yieldToIO, setTimeout as delay } from 'node:timers/promises';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath, URL } from 'node:url';
 import {
   attachOfficialPricing,
   attachSessionPricing,
   loadPricing,
-  officialPricingMetadata
+  officialPricingMetadata,
+  resolveOfficialPricing
 } from './pricing.ts';
 import { providerFromSource } from './provider.ts';
 import { localDateFromTimestamp } from './collectors/utils.ts';
@@ -60,20 +62,19 @@ import {
   upsertWorkItem
 } from './db.ts';
 import { loadCollectorConfig } from './collector-config.ts';
-import { detectCollectors, LIVE_COLLECT_SOURCES } from './collector-registry.ts';
-import { runPrivacyCheck } from './privacy-check.ts';
-import { buildModelPolicy, formatModelPolicyMarkdown } from './model-policy.ts';
-import { buildLiveSnapshot } from './live.ts';
+import { detectCollectors, LIVE_COLLECT_SOURCES, scheduledCollectNodeArgs, manualCollectNodeArgs } from './collector-registry.ts';
+import { buildLiveSnapshot, compactLiveWindow, appendLiveEvent, type LiveRows, priceLiveEvents } from './live.ts';
 import { getUsdCnyExchangeRate } from './exchange-rate.ts';
-import { applyCcusageImport, assertCcusageImportCanApply, ccusageImportWouldChange, parseCcusageJsonText, planCcusageImport } from './ccusage-import.ts';
 import { buildSourceHealth } from './source-health.ts';
 import { buildProjectCoverage, buildReviewWorkflow } from './project-coverage.ts';
 import { buildCoverageBridge } from './coverage-bridge.ts';
 import { buildEvidenceFlywheel } from './evidence-flywheel.ts';
-import { buildLocalTrust, buildLocalTrustSamples } from './local-trust.ts';
+import { buildLocalTrust, buildLocalTrustSamples, TRUST_SAMPLE_LIMIT } from './local-trust.ts';
 import {
   applyEvidenceSuggestions,
-  buildEvidenceAutopilotPlan
+  buildEvidenceAutopilotPlan,
+  dashboardEvidence,
+  summarizeAutoEvidence
 } from './evidence-autopilot.ts';
 
 type InputRecord = Record<string, unknown>;
@@ -109,7 +110,33 @@ const MAX_INGEST_ROWS = 50_000;
 const COLLECTION_STOP_GRACE_MS = 1_500;
 const db = openDb(dbPath);
 let activeCollection = null;
+let requestedDuringCollection = false;
 let lastCoverageGate = null;
+type DashboardBody = {
+  meta: {
+    coverageBridge: ReturnType<typeof buildCoverageBridge>;
+    evidenceFlywheel: ReturnType<typeof buildEvidenceFlywheel>;
+    localTrust: ReturnType<typeof buildLocalTrust>;
+  };
+  rows: Buffer[];
+};
+
+let dashboardRevision: {
+  etag: string;
+  inputs: string;
+  pricing: Awaited<ReturnType<typeof loadPricing>>;
+  coverage: unknown;
+  body?: WeakRef<DashboardBody>;
+  owner?: WeakMap<object, DashboardBody>;
+} | null = null;
+// 从看板原有的 4 MiB 字节预算中划出一小段。只保存脱敏后的 JSON，不持有原始会话对象。
+const TRUST_BYTES = 32 * 1024;
+let trustRevision: {
+  inputs: string;
+  coverage: unknown;
+  json: string;
+} | null = null;
+
 let collectionState: CollectionState = {
   status: 'idle',
   message: '尚未启动采集',
@@ -276,156 +303,91 @@ async function handleApi(req, url, res) {
   if (url.pathname === '/api/data' && req.method === 'GET') {
     if (!validateLocalRead(req, res, '数据接口')) return;
     const pricingData = await loadPricing(pricingCachePath);
-    const aliasRules = listProjectAliasRules(db);
-    const enabledAliasRules = aliasRules.filter(rule => rule.enabled);
-    const rawSessions = all(`
-      SELECT s.device, s.source,
-        s.session_id AS sessionId,
-        s.last_activity AS lastActivity,
-        s.project_path AS projectPath,
-        s.model,
-        s.input_tokens AS inputTokens,
-        s.output_tokens AS outputTokens,
-        s.cache_creation_tokens AS cacheCreationTokens,
-        s.cache_read_tokens AS cacheReadTokens,
-        s.cached_input_tokens AS cachedInputTokens,
-        s.reasoning_output_tokens AS reasoningOutputTokens,
-        s.total_tokens AS totalTokens,
-        s.cost_usd AS costUSD,
-        a.project_alias AS manualProjectAlias,
-        COALESCE(a.task_type, '未分类') AS taskType,
-        COALESCE(a.output_status, '未标注') AS outputStatus,
-        COALESCE(a.work_purpose, '未说明') AS workPurpose,
-        COALESCE(a.work_stage, '未说明') AS workStage,
-        COALESCE(a.value_level, '未评估') AS valueLevel,
-        a.note,
-        a.annotation_source AS annotationSource,
-        a.annotation_confidence AS annotationConfidence,
-        a.annotation_reason AS annotationReason,
-        a.auto_version AS autoVersion,
-        a.auto_run_id AS autoRunId,
-        a.auto_updated_at AS autoUpdatedAt,
-        a.updated_at AS annotationUpdatedAt,
-        o.output_url AS outputUrl,
-        o.output_label AS outputLabel,
-        COALESCE(o.output_type, '未分类') AS outputType,
-        o.updated_at AS outputUpdatedAt
-      FROM session_usage s
-      LEFT JOIN session_annotations a
-        ON a.device = s.device
-        AND a.source = s.source
-        AND a.session_id = s.session_id
-      LEFT JOIN session_outputs o
-        ON o.device = s.device
-        AND o.source = s.source
-        AND o.session_id = s.session_id
-      ORDER BY s.total_tokens DESC
-    `);
-    const rawRuns = all(`
-      SELECT id, device, source, status, message,
-        collected_at AS collectedAt
-      FROM collection_runs
-      ORDER BY collected_at DESC, id DESC
-      LIMIT 1000
-    `);
-
-    // Normalize sessions
-    const sessions = rawSessions.map(s => {
-      const projectPath = (s.projectPath && s.projectPath !== 'Unknown Project')
-        ? s.projectPath
-        : (s.sessionId ? String(s.sessionId).split('/').slice(-1)[0] || s.sessionId : null);
-      const ruleProjectAlias = matchProjectAliasRule(projectPath, enabledAliasRules);
-      const manualProjectAlias = s.manualProjectAlias || null;
-      const model = s.model || modelFromSessionId(s.sessionId);
+    const collectors = detectCollectors();
+    const now = new Date();
+    res.setHeader('Cache-Control', 'private, no-store');
+    const snapshot = await readDashboardBatch('data', batch => {
+      const inputs = dashboardInputs(collectors, now);
+      const matchingTag = dashboardRevision?.inputs === inputs && dashboardRevision.pricing === pricingData
+        && dashboardRevision.coverage === lastCoverageGate ? dashboardRevision.etag : null;
+      if (!matchingTag && dashboardRevision) dashboardRevision.owner = undefined;
+      if (matchingTag && req.headers['if-none-match'] === matchingTag) {
+        return { unchanged: true as const, matchingTag };
+      }
+      const body = matchingTag && dashboardRevision.body?.deref();
+      if (body) return { unchanged: false as const, matchingTag, body };
+      const aliasRules = batch.aliasRules ??= listProjectAliasRules(db);
+      const rawSessions = batch.sessions ??= readSessionRows();
+      // 从最近写入的行开始，减少排序堆替换。外层仍按时间和 id 从全部历史取前 1000 条。
+      const rawRuns = all(`
+        SELECT id, device, source, status, message,
+          collected_at AS collectedAt
+        FROM (SELECT id, device, source, status, message, collected_at FROM collection_runs ORDER BY id DESC LIMIT -1)
+        ORDER BY collected_at DESC, id DESC
+        LIMIT 1000
+      `);
+      const rawDaily = all(`
+        SELECT rowid AS id, device, source,
+          usage_date AS usageDate, model,
+          input_tokens AS inputTokens,
+          output_tokens AS outputTokens,
+          cache_creation_tokens AS cacheCreationTokens,
+          cache_read_tokens AS cacheReadTokens,
+          cached_input_tokens AS cachedInputTokens,
+          reasoning_output_tokens AS reasoningOutputTokens,
+          total_tokens AS totalTokens,
+          cost_usd AS costUSD
+        FROM daily_usage
+        ORDER BY usage_date DESC
+      `);
+      const workItems = listWorkItems(db);
+      const budgetProfiles = listBudgetProfiles(db);
+      const advisorActions = listAdvisorActions(db);
+      const tokenEvents = listTokenEvents(db, { limit: 1000 });
+      const summary = batch.summary ??= usageSummary();
+      const tokenEventTotals = summary.eventRows;
+      const runtime = runtimeMetadata(summary, rawRuns[0] ?? null);
+      const sourceHealthRows = sourceHealth(collectors, summary);
       return {
-        ...s,
-        ...DEFAULT_SESSION_ANNOTATION,
-        model,
-        lastActivity: s.lastActivity ? localDateFromTimestamp(s.lastActivity, null) : null,
-        source: s.source,
-        projectPath,
-        projectAlias: manualProjectAlias || ruleProjectAlias || null,
-        manualProjectAlias,
-        ruleProjectAlias,
-        taskType: s.taskType || DEFAULT_SESSION_ANNOTATION.taskType,
-        outputStatus: s.outputStatus || DEFAULT_SESSION_ANNOTATION.outputStatus,
-        workPurpose: s.workPurpose || DEFAULT_SESSION_ANNOTATION.workPurpose,
-        workStage: s.workStage || DEFAULT_SESSION_ANNOTATION.workStage,
-        valueLevel: s.valueLevel || DEFAULT_SESSION_ANNOTATION.valueLevel,
-        note: s.note || null,
-        annotationSource: s.annotationSource || null,
-        annotationConfidence: s.annotationConfidence == null ? null : Number(s.annotationConfidence),
-        annotationReason: s.annotationReason || null,
-        autoVersion: s.autoVersion || null,
-        autoRunId: s.autoRunId || null,
-        autoUpdatedAt: s.autoUpdatedAt || null,
-        attributionQuality: attributionQuality(s.annotationSource, s.annotationConfidence, s.annotationUpdatedAt),
-        annotationUpdatedAt: s.annotationUpdatedAt || null,
-        outputUrl: s.outputUrl || null,
-        outputLabel: s.outputLabel || null,
-        outputType: s.outputType || DEFAULT_SESSION_ANNOTATION.outputType,
-        outputUpdatedAt: s.outputUpdatedAt || null
+        unchanged: false as const, matchingTag, inputs, coverage: lastCoverageGate, aliasRules, rawSessions, rawRuns, rawDaily,
+        workItems, budgetProfiles, advisorActions, tokenEvents, tokenEventTotals, runtime, sourceHealthRows
       };
     });
-
-    // Build (device, source) -> projectPath map for enriching daily rows
-    // Use the project with the most tokens for each (device, source) pair
-    const projMap = new Map();
-    for (const s of rawSessions) {
-      const proj = (s.projectPath && s.projectPath !== 'Unknown Project')
-        ? s.projectPath
-        : (s.sessionId ? String(s.sessionId).split('/').slice(-1)[0] || s.sessionId : null);
-      if (!proj) continue;
-      const key = `${s.device}::${s.source}`;
-      const cur = projMap.get(key);
-      if (!cur || s.totalTokens > cur.tokens) {
-        projMap.set(key, { project: proj, tokens: s.totalTokens });
-      }
+    if (snapshot.unchanged) {
+      res.writeHead(304, { ETag: snapshot.matchingTag });
+      res.end();
+      return;
     }
+    if (snapshot.body) {
+      sendDashboard(res, snapshot.matchingTag, snapshot.body, now.toISOString());
+      return;
+    }
+    const {
+      matchingTag, inputs, aliasRules, rawSessions, rawRuns, rawDaily,
+      workItems, budgetProfiles, advisorActions, tokenEvents, tokenEventTotals, runtime, sourceHealthRows
+    } = snapshot;
+    // 明细事务已经释放。让等待的套接字先进入事件循环，再执行同步计价。
+    await yieldToIO();
+    const enabledAliasRules = aliasRules.filter(rule => rule.enabled);
 
-    const rawDaily = all(`
-      SELECT rowid AS id, device, source,
-        usage_date AS usageDate, model,
-        input_tokens AS inputTokens,
-        output_tokens AS outputTokens,
-        cache_creation_tokens AS cacheCreationTokens,
-        cache_read_tokens AS cacheReadTokens,
-        cached_input_tokens AS cachedInputTokens,
-        reasoning_output_tokens AS reasoningOutputTokens,
-        total_tokens AS totalTokens,
-        cost_usd AS costUSD
-      FROM daily_usage
-      ORDER BY usage_date DESC
-    `);
+    // 按词元降序读取的会话中，第一个有项目路径的会话代表该设备和来源。
+    const projMap = new Map<string, string>();
+    const pricedSessions = rawSessions.map(row => {
+      const session: InputRecord = priceSession(row, enabledAliasRules, pricingData);
+      const key = `${session.device}::${session.source}`;
+      if (session.projectPath && !projMap.has(key)) projMap.set(key, String(session.projectPath));
+      return session;
+    });
+
     const daily = rawDaily.map(d => attachOfficialPricing({
       ...d,
-      projectPath: projMap.get(`${d.device}::${d.source}`)?.project || null
+      projectPath: projMap.get(`${d.device}::${d.source}`) || null
     }, d.model, providerFromSource(d.source), pricingData, d.usageDate == null ? null : String(d.usageDate)));
-    const pricedSessions = sessions.map(s => attachSessionPricing(
-      s,
-      s.model,
-      providerFromSource(s.source),
-      pricingData,
-      // 有落库成本时保留逐事件累加值;无落库成本时按最后活动日取价目档
-      // (gpt-5.4-mini 等仅有时间表的模型不再按 0 计)
-      s.lastActivity || null
-    ));
 
-    const workItems = listWorkItems(db);
-    const budgetProfiles = listBudgetProfiles(db);
-    const advisorActions = listAdvisorActions(db);
-    const tokenEvents = listTokenEvents(db, { limit: 1000 });
-    const tokenEventTotals = tokenEventTotalRows();
-    const runtime = runtimeMetadata();
-    const sourceHealthRows = sourceHealth();
+    // 冷读已释放 SQLite 快照。计价与归因之间让出一次事件循环，处理晚到的健康请求。
+    await yieldToIO();
     const coverageBridge = buildCoverageBridge({ sourceHealth: sourceHealthRows });
-    const evidencePlan = buildEvidenceAutopilotPlan({
-      sessions: pricedSessions,
-      projectAliasRules: aliasRules,
-      period: 'all',
-      threshold: AUTO_ATTRIBUTION_THRESHOLD,
-      scanGit: false
-    });
+    const evidencePlan = dashboardEvidence(pricedSessions, aliasRules, now);
     const evidenceFlywheel = buildEvidenceFlywheel({
       sessions: pricedSessions,
       workItems,
@@ -445,32 +407,50 @@ async function handleApi(req, url, res) {
       evidenceFlywheel
     });
 
-    sendJson(res, {
-      meta: {
-        taskTypes: TASK_TYPES,
-        outputStatuses: OUTPUT_STATUSES,
-        workPurposes: WORK_PURPOSES,
-        workStages: WORK_STAGES,
-        valueLevels: VALUE_LEVELS,
-        annotationSources: ANNOTATION_SOURCES,
-        budgetWindowTypes: BUDGET_WINDOW_TYPES,
-        advisorActionStatuses: ADVISOR_ACTION_STATUSES,
-        outputTypes: OUTPUT_TYPES,
-        projectAliasMatchTypes: PROJECT_ALIAS_MATCH_TYPES,
-        projectAliasRules: aliasRules,
-        demoMode: runtime.demoMode,
-        dataMode: runtime.dataMode,
-        runtime,
-        officialPricing: officialPricingMetadata(daily, pricingData),
-        sourceHealth: sourceHealthRows,
-        coverageBridge,
-        evidenceFlywheel,
-        localTrust,
-        projectCoverage: buildProjectCoverage({ sessions: pricedSessions }),
-        reviewWorkflow: buildReviewWorkflow({ sessions: pricedSessions, advisorActions })
-      },
-      daily,
-      sessions: pricedSessions,
+    // 首屏看板已按相同规则计算可信度。仅当每条会话与内置价目状态一致才可共享。
+    // 后续请求仍在独立读事务中复核版本、来源、日期和覆盖状态。
+    if (!trustRevision && pricedSessions.every(session => session.model &&
+      session.pricingStatus === trustPriceStatus(session.model, providerFromSource(session.source), session.lastActivity))) {
+      const json = JSON.stringify(localTrust);
+      if (Buffer.byteLength(json) <= TRUST_BYTES) trustRevision = { inputs, coverage: snapshot.coverage, json };
+    }
+    const etag = matchingTag ?? `W/"${randomUUID()}"`;
+    const meta = {
+      taskTypes: TASK_TYPES,
+      outputStatuses: OUTPUT_STATUSES,
+      workPurposes: WORK_PURPOSES,
+      workStages: WORK_STAGES,
+      valueLevels: VALUE_LEVELS,
+      annotationSources: ANNOTATION_SOURCES,
+      budgetWindowTypes: BUDGET_WINDOW_TYPES,
+      advisorActionStatuses: ADVISOR_ACTION_STATUSES,
+      outputTypes: OUTPUT_TYPES,
+      projectAliasMatchTypes: PROJECT_ALIAS_MATCH_TYPES,
+      projectAliasRules: aliasRules,
+      demoMode: runtime.demoMode,
+      dataMode: runtime.dataMode,
+      runtime,
+      officialPricing: officialPricingMetadata(daily, pricingData),
+      sourceHealth: sourceHealthRows,
+      coverageBridge,
+      evidenceFlywheel,
+      localTrust,
+      projectCoverage: buildProjectCoverage({ sessions: pricedSessions }),
+      reviewWorkflow: buildReviewWorkflow({ sessions: pricedSessions, advisorActions })
+    };
+    // 归因与大响应序列化分别执行，期间不持有数据库锁。
+    await yieldToIO();
+    // 分段编码以限制 UTF-16 临时字符串的峰值。先完成整个响应的编码再写出。
+    // 先转成 UTF-8，再裁去 JSON 外层括号，避免拼接字符串时再复制整个分段。
+    const rows = [Buffer.from(JSON.stringify({ daily })).subarray(1, -1), Buffer.from(',"sessions":[')];
+    const comma = Buffer.from(',');
+    for (let start = 0; start < pricedSessions.length; start += 512) {
+      if (start) rows.push(comma);
+      const chunk = Buffer.from(JSON.stringify(pricedSessions.slice(start, start + 512)));
+      rows.push(chunk.subarray(1, -1));
+    }
+    if (pricedSessions.length > 512) await yieldToIO();
+    rows.push(Buffer.from('],'), Buffer.from(JSON.stringify({
       workItems,
       budgetProfiles,
       advisorActions,
@@ -481,49 +461,112 @@ async function handleApi(req, url, res) {
         message: r.message ? String(r.message).replace(/\n/g, ' ').replace(/\s+/g, ' ').trim() : '',
         device: r.device ? String(r.device).replace(/\.local$/, '').replace(/^(.{30}).+$/, '$1…') : r.device
       }))
-    });
+    })).subarray(1));
+    const body = { meta, rows };
+    // 复用本次发送的字节，不保留大行集。GC 回收后沿原路径重建，ETag 仍可校验。
+    dashboardRevision = {
+      etag, inputs, pricing: pricingData, coverage: snapshot.coverage,
+      body: rows.reduce((n, part) => n + part.length, 0) <= 4 * 1024 * 1024 - TRUST_BYTES ? new WeakRef(body) : undefined
+    };
+    // 只让发送本次明细的连接保活同一份弱缓存。连接可回收，切换版本时旧映射随之丢弃。
+    // 后续仍先检查权限和版本，再通过弱引用复用。没有按连接复制响应或增加定时器。
+    if (dashboardRevision.body) dashboardRevision.owner = new WeakMap([[req.socket, body]]);
+    sendDashboard(res, etag, body);
     return;
   }
   if (url.pathname === '/api/collectors' && req.method === 'GET') {
     if (!validateLocalRead(req, res, '采集器接口')) return;
     const collectors = detectCollectors();
-    sendJson(res, { collectors, sourceHealth: sourceHealth(collectors) });
+    await prepareEventSummary();
+    sendJson(res, { collectors, sourceHealth: withReadSnapshot(() => sourceHealth(collectors)) });
     return;
   }
   if (url.pathname === '/api/source-health' && req.method === 'GET') {
     if (!validateLocalRead(req, res, '来源健康接口')) return;
-    sendJson(res, { sources: sourceHealth() });
+    // 只等待事件小计。独立快照复核当前版本，明细读取不占用健康响应的事务。
+    const collectors = detectCollectors();
+    await prepareEventSummary();
+    const sources = withReadSnapshot(() => sourceHealth(collectors));
+    sendJson(res, { sources });
     return;
   }
   if (url.pathname === '/api/coverage-bridge' && req.method === 'GET') {
     if (!validateLocalRead(req, res, '覆盖桥接口')) return;
-    const rows = sourceHealth();
+    await prepareEventSummary();
+    const rows = withReadSnapshot(sourceHealth);
     sendJson(res, { ok: true, coverageBridge: buildCoverageBridge({ sourceHealth: rows }) });
     return;
   }
   if (url.pathname === '/api/local-trust' && req.method === 'GET') {
     if (!validateLocalRead(req, res, '本地可信度接口')) return;
-    const payload = buildLocalTrustPayload();
-    sendJson(res, { ok: true, localTrust: payload.localTrust });
+    const collectors = detectCollectors();
+    const now = new Date();
+    // 汇总已预热而会话明细仍冷时，先让同批健康请求进入回调。等待后再核实版本。
+    if (lastUsageSummary?.revision === databaseRevision() &&
+        (trustRevision?.coverage !== lastCoverageGate || trustRevision?.inputs !== dashboardInputs(collectors, now))) {
+      await yieldToIO();
+    }
+    const snapshot = await readDashboardBatch('summary', batch => {
+      const inputs = dashboardInputs(collectors, now);
+      const cached = trustRevision?.inputs === inputs && trustRevision.coverage === lastCoverageGate
+        ? trustRevision.json : null;
+      if (cached) return { cached } as const;
+      const summary = batch.summary ??= usageSummary();
+      return {
+        inputs, coverage: lastCoverageGate,
+        rawSessions: batch.sessions ??= readSessionRows(),
+        projectAliasRules: batch.aliasRules ??= listProjectAliasRules(db),
+        daily: all('SELECT total_tokens AS totalTokens FROM daily_usage ORDER BY usage_date DESC'),
+        tokenEvents: listTokenEvents(db, { limit: TRUST_SAMPLE_LIMIT }),
+        tokenEventTotals: summary.eventRows,
+        runtime: runtimeMetadata(summary),
+        sourceHealthRows: sourceHealth(collectors, summary)
+      };
+    });
+    if (snapshot.cached) {
+      sendJson(res, { ok: true, localTrust: { ...JSON.parse(snapshot.cached), generatedAt: now.toISOString() } });
+      return;
+    }
+
+    // 先完成可信度，再让同批看板计价。
+    const { inputs, coverage, rawSessions, projectAliasRules, daily,
+      tokenEvents, tokenEventTotals, runtime, sourceHealthRows } = snapshot;
+    const enabledRules = projectAliasRules.filter(rule => rule.enabled);
+    const sessions = rawSessions.map(row => priceSession(row, enabledRules, null, true));
+    const coverageBridge = buildCoverageBridge({ sourceHealth: sourceHealthRows });
+    const evidenceFlywheel = buildEvidenceFlywheel({
+      sessions, evidencePlan: summarizeAutoEvidence(sessions, projectAliasRules, now),
+      coverageBridge, includeQueues: false
+    });
+    const localTrust = buildLocalTrust({
+      runtime, coverageBridge, sourceHealth: sourceHealthRows, daily,
+      sessions, tokenEvents, tokenEventTotals, evidenceFlywheel
+    });
+    const json = JSON.stringify(localTrust);
+    trustRevision = Buffer.byteLength(json) <= TRUST_BYTES ? { inputs, coverage, json } : null;
+    sendJson(res, { ok: true, localTrust });
     return;
   }
   if (url.pathname === '/api/local-trust/samples' && req.method === 'GET') {
     if (!validateLocalRead(req, res, '本地可信度样本接口')) return;
     const source = url.searchParams.get('source');
     const limit = Number(url.searchParams.get('limit') || 20);
-    const payload = buildLocalTrustPayload();
-    sendJson(res, {
-      ok: true,
-      samples: buildLocalTrustSamples({
-        tokenEvents: payload.tokenEvents,
-        sessions: payload.sessions,
+    const samples = withReadSnapshot(() => {
+      const tokenEvents = listTokenEvents(db, { limit: 1000 });
+      // 只有缺失展示字段的事件需要从会话回填，仍然先取最近千条再按来源筛选。
+      const needsSession = tokenEvents.some(e => !e.source || !e.model || !e.sessionId || !e.timestamp);
+      return buildLocalTrustSamples({
+        tokenEvents,
+        sessions: needsSession ? buildAutoAttributionContext().sessions : [],
         source,
         limit
-      })
+      });
     });
+    sendJson(res, { ok: true, samples });
     return;
   }
   if (url.pathname === '/api/evidence-flywheel' && req.method === 'GET') {
+    await prepareEventSummary();
     handleEvidenceFlywheel(req, url, res);
     return;
   }
@@ -590,41 +633,170 @@ async function handleApi(req, url, res) {
   if (url.pathname === '/api/live' && req.method === 'GET') {
     if (!validateLocalRead(req, res, '实时监控接口')) return;
     const schedule = scheduledCollectConfig();
-    const latestRun = latestCollectionRun();
     const windowMinutes = Number(url.searchParams.get('windowMinutes') || 15);
     if (!Number.isFinite(windowMinutes) || windowMinutes < 1 || windowMinutes > 10_080) {
       sendJson(res, { error: 'windowMinutes must be between 1 and 10080.' }, 400);
       return;
     }
-    const budgetProfiles = listBudgetProfiles(db).filter(profile => profile.enabled);
+    // 先等待价目，再按同一数据库版本读取实时窗口。
+    const pricingData = await loadPricing(pricingCachePath);
+    const read = (slice: boolean) => withReadSnapshot(() => {
+      const revision = databaseRevision();
+      const budgetProfiles = listBudgetProfiles(db).filter(profile => profile.enabled);
+      const windows = [windowMinutes, ...budgetProfiles.map(profile => Number(profile.windowMinutes))]
+        .filter(value => Number.isFinite(value) && value > 0);
+      const minutes = Math.min(10_080, Math.max(1, ...windows));
+      const since = new Date(Date.now() - minutes * 60 * 1000).toISOString();
+      if (lastLiveRead?.revision === revision && lastLiveRead.pricing === pricingData) {
+        const cached = lastLiveRead.value.deref();
+        if (cached) {
+          const rows = cached.normalizedEvents;
+          if (since < lastLiveRead.since && lastLiveRead.partial) {
+            // 已缓存 [下界, +∞)，只补齐更早的半开区间。相同时间戳始终在同一侧。
+            const page = livePage(since, lastLiveRead.since, slice);
+            return { data: cached, budgetProfiles, fresh: false as const, page, revision, since };
+          }
+          if (since >= lastLiveRead.since) {
+            let end = rows.length;
+            while (end && rows[end - 1].timestamp < since) end--;
+            const data = end === rows.length ? cached : { ...cached, normalizedEvents: rows.slice(0, end) };
+            return { data, budgetProfiles, fresh: false as const };
+          }
+        }
+      }
+      const now = new Date();
+      // 紧凑窗口已覆盖 [since, +∞)。扩大范围时只补左边的半开区间，保留原窗口供后续切换。
+      const cached = largeLiveRead?.revision === revision && largeLiveRead.pricing === pricingData
+        && now.getTime() >= largeLiveRead.window.latest ? largeLiveRead : null;
+      const page = cached && since >= cached.since ? null : livePage(since, cached?.since ?? null, slice);
+      // 同版本紧凑窗口只记最新采集的行号。跨提交重新比较全表时间和同时间的 id。
+      const runId = cached ? cached.runId : (one(`
+        SELECT CAST(id AS TEXT) AS id FROM collection_runs
+        WHERE collected_at = (SELECT MAX(collected_at) FROM collection_runs)
+        ORDER BY id DESC LIMIT 1
+      `)?.id as string | undefined) ?? null;
+      const data = {
+        sessions: liveSessions(),
+        normalizedEvents: page?.rows ?? [],
+        runId,
+        runs: runId === null ? [] : db.prepare(`
+          SELECT device, source, status, message, collected_at AS collectedAt
+          FROM collection_runs WHERE id = ?
+        `).all(runId),
+        latestEventAt: latestTokenEventAt()
+      };
+      if (cached) return {
+        data, budgetProfiles, fresh: false as const, packed: {
+          window: cached.window,
+          // 上次复核可能缩短有效范围，物理数组仍有旧尾部。补读时必须排除它。
+          since: Date.parse(since < cached.since ? cached.since : since)
+        }, since, now, revision, page
+      };
+      return { data, budgetProfiles, fresh: true as const, revision, since, page };
+    });
+    let snapshot = read(true);
+    // 让出前已关闭游标和读事务。版本变化则丢弃旧页，在同一短生命周期快照内重读一次。
+    // 首万条仍保留全部字段，供弱缓存和并列时间戳回退使用。
+    const hasDetails = (rows: LiveRows, now: number) => {
+      if (rows.length < 10_000) return false;
+      for (let i = 0; i < 25; i++) {
+        if (typeof rows[i].timestamp !== 'string') return false;
+        const at = Date.parse(rows[i].timestamp);
+        if (!(at <= now && at >= now - windowMinutes * 60_000)) return false;
+      }
+      return true;
+    };
+    let totalsOnly = false;
+    if (snapshot.page?.before) {
+      totalsOnly = snapshot.fresh && hasDetails(snapshot.page.rows, Date.now());
+      activeLivePages++;
+      try {
+        while (snapshot.page?.before) {
+          await yieldToIO();
+          const next = withReadSnapshot(() => databaseRevision() === snapshot.revision
+            ? livePage(snapshot.since, snapshot.page.before, true, snapshot.page.rows, totalsOnly) : null);
+          if (!next) {
+            totalsOnly = false;
+            snapshot = read(false);
+            break;
+          }
+          snapshot.page.before = next.before;
+        }
+      } finally {
+        activeLivePages--;
+      }
+    }
+    // 大窗口末页已关闭读事务，先让等待中的套接字进来。
+    if (snapshot.page?.rows.length > 10_000) await yieldToIO();
+    // 分页期间窗口可能滑过第 25 条，或系统时钟回拨。与生成响应使用同一个时刻。
+    let responseTime = totalsOnly ? new Date() : undefined;
+    if (responseTime && !hasDetails(snapshot.page.rows, responseTime.getTime())) {
+      snapshot = read(false);
+      responseTime = undefined;
+    }
+    const { data, budgetProfiles } = snapshot;
+    let rows = data.normalizedEvents;
+    // 无预算时直接遍历验证通过的紧凑列，不给数万条即将释放的对象补写时间和价格。
+    const hydrate = budgetProfiles.length > 0;
+    const verified = snapshot.fresh && largeLiveRead?.pricing === pricingData
+      && snapshot.since >= largeLiveRead.since && Date.now() >= largeLiveRead.window.latest
+      && largeLiveRead.window.matches(rows, Date.parse(snapshot.since), hydrate) ? largeLiveRead.window : null;
+    let packedPrefix = snapshot.packed;
+    if (verified && !hydrate) {
+      rows.length = 0;
+      packedPrefix = { window: verified, since: Date.parse(snapshot.since) };
+    }
+    if (snapshot.page && !verified) {
+      const priced = priceLiveEvents(snapshot.page.rows, pricingData);
+      if (!snapshot.fresh && !snapshot.packed) rows = rows.concat(priced);
+    }
     sendJson(res, buildLiveSnapshot({
-      sessions: liveSessions(),
-      tokenEvents: liveTokenEvents({ windowMinutes, budgetProfiles }),
-      budgetProfiles,
-      runs: all(`
-        SELECT device, source, status, message, collected_at AS collectedAt
-        FROM collection_runs
-        ORDER BY collected_at DESC, id DESC
-        LIMIT 5
-      `),
+      ...data, normalizedEvents: rows, packedPrefix, budgetProfiles, now: snapshot.now ?? responseTime,
       windowMinutes,
-      latestEventAt: latestTokenEventAt(),
-      latestCollectionRunAt: collectionState.finishedAt || latestRun?.collectedAt || null,
+      latestCollectionRunAt: collectionState.finishedAt || data.runs[0]?.collectedAt || null,
       collectionState,
       refreshIntervalSeconds: schedule.intervalSeconds,
       autoCollectEnabled: schedule.enabled,
       demoMode: demoModeEnabled(),
-      pricingData: await loadPricing(pricingCachePath)
+      pricingData
     }));
+    // 先写出实时响应，再为下一次读取保存数据。中间不让出事件循环。
+    if (snapshot.page) {
+      // 缩窗复核可能只覆盖物理数组的一部分。只有整个前缀仍有效才合并大段补读。
+      const prefix = snapshot.packed;
+      if (prefix && (rows.length <= 10_000 || prefix.since > prefix.window.oldest)) return;
+      const window = verified ?? compactLiveWindow(rows, prefix?.window);
+      if (window) {
+        largeLiveRead = { revision: snapshot.revision, pricing: pricingData, since: snapshot.since, window, runId: data.runId };
+        lastLiveRead = null;
+      } else if (snapshot.fresh) {
+        largeLiveRead = null;
+        // 超限或非标准输入沿用弱引用。跨越边界的同一时间戳整组留给下一次补读。
+        let end = Math.min(10_000, rows.length);
+        if (end < rows.length) {
+          const boundary = rows[end].timestamp;
+          while (end && rows[end - 1].timestamp === boundary) end--;
+        }
+        const complete = end === rows.length;
+        const cached = complete ? data : { ...data, normalizedEvents: rows.slice(0, end) };
+        lastLiveRead = (complete || end > 0) && rows.every(row => typeof row.timestamp === 'string')
+          ? { revision: snapshot.revision, pricing: pricingData, partial: !complete,
+            since: complete ? snapshot.since : rows[end - 1].timestamp,
+            value: new WeakRef(cached) }
+          : null;
+      }
+    }
     return;
   }
   if (url.pathname === '/api/privacy-check' && req.method === 'GET') {
     if (!validateLocalRead(req, res, '隐私检查接口')) return;
+    const { runPrivacyCheck } = await import('./privacy-check.ts');
     sendJson(res, runPrivacyCheck());
     return;
   }
   if (url.pathname === '/api/model-policy.md' && req.method === 'GET') {
     if (!validateLocalRead(req, res, '模型策略接口')) return;
+    const { buildModelPolicy, formatModelPolicyMarkdown } = await import('./model-policy.ts');
     const { sessions } = buildAutoAttributionContext();
     sendText(res, formatModelPolicyMarkdown(buildModelPolicy({ sessions })), 'text/markdown; charset=utf-8');
     return;
@@ -861,7 +1033,7 @@ function handleEvidenceFlywheel(req, url, res) {
 
   try {
     const { sessions, projectAliasRules } = buildAutoAttributionContext();
-    const sourceHealthRows = sourceHealth();
+    const sourceHealthRows = withReadSnapshot(sourceHealth);
     const coverageBridge = buildCoverageBridge({ sourceHealth: sourceHealthRows });
     const evidencePlan = buildEvidenceAutopilotPlan({
       sessions,
@@ -1051,6 +1223,7 @@ async function handleImportCcusageJson(req, res) {
       throw new Error('apply 必须是布尔值');
     }
     const apply = body.apply === true;
+    const { applyCcusageImport, assertCcusageImportCanApply, ccusageImportWouldChange, parseCcusageJsonText, planCcusageImport } = await import('./ccusage-import.ts');
     const input = body.payload != null
       ? parseCcusageJsonText(JSON.stringify(body.payload))
       : parseCcusageJsonText(body.text || body.json || '');
@@ -1111,7 +1284,11 @@ function startCollection({ reason = 'manual' } = {}) {
   }
 
   const sources = LIVE_COLLECT_SOURCES;
-  const args = [collectionEntryPoint(), '--apply', '--yes', '--sources', sources, '--json'];
+  const manual = reason === 'live-refresh' || reason === 'manual';
+  const args = [
+    ...(manual ? manualCollectNodeArgs(sources) : scheduledCollectNodeArgs()),
+    collectionEntryPoint(), '--apply', '--yes', '--sources', sources, '--json'
+  ];
   const device = collectionDevice();
   if (device) args.push('--device', device);
   if (process.env.DB_PATH) args.push('--db', process.env.DB_PATH);
@@ -1128,15 +1305,14 @@ function startCollection({ reason = 'manual' } = {}) {
       TOKEN_WORK_SCHEDULED_INCREMENTAL: '1',
       // WorkBuddy may keep a trace open without advancing its file mtime.
       // A user-requested refresh must still reread its structured usage.
-      TOKEN_WORK_FULL_REFRESH_SOURCES: reason === 'live-refresh' || reason === 'manual'
-        ? 'workbuddy'
-        : ''
+      TOKEN_WORK_FULL_REFRESH_SOURCES: manual ? 'workbuddy' : ''
     },
     detached: process.platform !== 'win32',
     windowsHide: true
   });
 
   activeCollection = child;
+  requestedDuringCollection = false;
   let stdout = '';
   let stderr = '';
   let completed = false;
@@ -1158,7 +1334,7 @@ function startCollection({ reason = 'manual' } = {}) {
   child.stdout.on('data', chunk => { stdout += chunk; });
   child.stderr.on('data', chunk => { stderr += chunk; });
 
-  const complete = code => {
+  const complete = async code => {
     if (completed || activeCollection !== child) return;
     completed = true;
     activeCollection = null;
@@ -1193,6 +1369,14 @@ function startCollection({ reason = 'manual' } = {}) {
     };
     if (collectionState.status === 'error') {
       console.error(`[collect] ${collectionState.message}`);
+    } else if (requestedDuringCollection && !shuttingDown) {
+      // 采集期间仍有读者时，提交后立即更新已有小计。请求共用同一任务并在读事务内复核版本。
+      try {
+        await prepareEventSummary();
+      } catch (error) {
+        // 采集已经成功。只影响本次小计，后续正常读取仍会按版本重试。
+        if (!shuttingDown) console.warn('server startCollection 采集后事件汇总未完成', error);
+      }
     }
   };
 
@@ -1416,113 +1600,95 @@ function liveSessions() {
   }));
 }
 
-function liveTokenEvents({ windowMinutes = 15, budgetProfiles = [] } = {}) {
-  const windows = [
-    Number(windowMinutes),
-    ...budgetProfiles.map(profile => Number(profile.windowMinutes))
-  ].filter(value => Number.isFinite(value) && value > 0);
-  const maxWindowMinutes = Math.min(10_080, Math.max(1, ...windows));
-  const since = new Date(Date.now() - maxWindowMinutes * 60 * 1000).toISOString();
-  return db.prepare(`
-    SELECT event_id AS eventId, device, source, session_id AS sessionId,
-      timestamp, model,
-      input_tokens AS inputTokens,
-      output_tokens AS outputTokens,
-      cache_read_tokens AS cacheReadTokens,
-      cache_creation_tokens AS cacheCreationTokens,
-      reasoning_tokens AS reasoningTokens,
-      tool_category AS toolCategory,
-      file_extension AS fileExtension
-    FROM token_events
-    WHERE timestamp >= ?
-    ORDER BY timestamp DESC
-  `).all(since);
-}
+let activeLivePages = 0;
+let largeLiveRead: {
+  runId: string | null;
+  revision: string;
+  pricing: Awaited<ReturnType<typeof loadPricing>>;
+  since: string;
+  window: ReturnType<typeof compactLiveWindow>;
+} | null = null;
 
-function buildLocalTrustPayload() {
-  const { sessions, projectAliasRules } = buildAutoAttributionContext();
-  const daily = all(`
-    SELECT rowid AS id, device, source,
-      usage_date AS usageDate, model,
-      input_tokens AS inputTokens,
-      output_tokens AS outputTokens,
-      cache_creation_tokens AS cacheCreationTokens,
-      cache_read_tokens AS cacheReadTokens,
-      cached_input_tokens AS cachedInputTokens,
-      reasoning_output_tokens AS reasoningOutputTokens,
-      total_tokens AS totalTokens,
-      cost_usd AS costUSD
-    FROM daily_usage
-    ORDER BY usage_date DESC
-  `).map(row => attachOfficialPricing(
-    row,
-    row.model,
-    providerFromSource(row.source),
-    null,
-    row.usageDate == null ? null : String(row.usageDate)
-  ));
-  const runs = all(`
-    SELECT id, device, source, status, message, collected_at AS collectedAt
-    FROM collection_runs
-    ORDER BY id DESC
-    LIMIT 1000
+let lastLiveRead: {
+  revision: string;
+  pricing: Awaited<ReturnType<typeof loadPricing>>;
+  since: string;
+  partial: boolean;
+  value: WeakRef<{
+    sessions: ReturnType<typeof liveSessions>;
+    normalizedEvents: LiveRows;
+    runId: string | null;
+    runs: ReturnType<typeof all>;
+    latestEventAt: ReturnType<typeof latestTokenEventAt>;
+  }>;
+} | null = null;
+
+// 查询在页内同步完成。直接传列，避免为每条事件分配列数组和迭代结果。
+let liveTarget: LiveRows | null = null;
+db.function('token_work_live_event', { directOnly: true },
+  (id, device, source, session, time, model, input, output, read, write, reasoning, tool, extension) => {
+    appendLiveEvent(liveTarget, id, device, source, session, time, model, input, output, read, write, reasoning, tool, extension);
+    return 1;
+  });
+
+function liveEventRows(since: string, before?: string, rows: LiveRows = [], totalsOnly = false) {
+  const statement = db.prepare(`
+    SELECT SUM(token_work_live_event(event_id, device, source, session_id, timestamp, model,
+      input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, reasoning_tokens,
+      tool_category, file_extension))
+    FROM (
+      SELECT ${totalsOnly ? 'NULL AS event_id' : 'event_id'}, device, source, session_id, timestamp, model,
+        input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, reasoning_tokens,
+        ${totalsOnly ? 'NULL AS tool_category, NULL AS file_extension' : 'tool_category, file_extension'}
+      FROM token_events
+      WHERE timestamp >= ? ${before ? 'AND timestamp < ?' : ''}
+      ORDER BY timestamp DESC LIMIT -1
+    )
   `);
-  const workItems = listWorkItems(db);
-  const advisorActions = listAdvisorActions(db);
-  const tokenEvents = listTokenEvents(db, { limit: 1000 });
-  const tokenEventTotals = tokenEventTotalRows();
-  const runtime = runtimeMetadata();
-  const sourceHealthRows = sourceHealth();
-  const coverageBridge = buildCoverageBridge({ sourceHealth: sourceHealthRows });
-  const evidencePlan = buildEvidenceAutopilotPlan({
-    sessions,
-    projectAliasRules,
-    period: 'all',
-    threshold: AUTO_ATTRIBUTION_THRESHOLD,
-    scanGit: false
-  });
-  const evidenceFlywheel = buildEvidenceFlywheel({
-    sessions,
-    workItems,
-    advisorActions,
-    evidencePlan,
-    coverageBridge
-  });
-  return {
-    daily,
-    sessions,
-    runs,
-    tokenEvents,
-    localTrust: buildLocalTrust({
-      runtime,
-      coverageBridge,
-      sourceHealth: sourceHealthRows,
-      daily,
-      sessions,
-      tokenEvents,
-      tokenEventTotals,
-      runs,
-      evidenceFlywheel
-    })
-  };
+  liveTarget = rows;
+  try {
+    statement.get(...(before ? [since, before] : [since]));
+    return rows;
+  } finally {
+    liveTarget = null;
+  }
 }
 
-function tokenEventTotalRows() {
-  return all(`
-    SELECT source,
-      COALESCE(SUM(input_tokens), 0) AS inputTokens,
-      COALESCE(SUM(output_tokens), 0) AS outputTokens,
-      COALESCE(SUM(cache_read_tokens), 0) AS cacheReadTokens,
-      COALESCE(SUM(cache_creation_tokens), 0) AS cacheCreationTokens,
-      COALESCE(SUM(reasoning_tokens), 0) AS reasoningTokens
-    FROM token_events
+function databaseRevision() {
+  // data_version 仅反映其他连接的提交，同一连接的导入由 total_changes 补足。
+  // 先取版本再查表，期间若有外部提交，下次读取会自动失效。
+  const version = one('PRAGMA data_version').data_version;
+  const changes = one('SELECT total_changes() AS n').n;
+  return `${version}:${changes}`;
+}
+
+type UsageSummary = Record<'eventRows' | 'dailyRows' | 'sessionRows' | 'runs', ReturnType<typeof all>>;
+let lastUsageSummary: {
+  revision: string;
+  eventRows: UsageSummary['eventRows'];
+  summary: UsageSummary | null;
+} | null = null;
+
+function usageSummary() {
+  const revision = databaseRevision();
+  const cached = lastUsageSummary?.revision === revision ? lastUsageSummary : null;
+  if (cached?.summary) return cached.summary;
+
+  // 先沿现有 (device, source, session_id) 索引分组，再合并同一来源的设备。
+  // 健康度和可信度共用一次事件扫描，仍与日表、会话表独立对账。
+  const eventRows = cached?.eventRows ?? all(`
+    SELECT source, SUM(n) AS count, MAX(latest) AS latestEventAt,
+      SUM(tokens) AS totalTokens
+    FROM (
+      SELECT source, COUNT(*) AS n, MAX(timestamp) AS latest,
+        SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens + reasoning_tokens) AS tokens
+      FROM token_events
+      GROUP BY device, source
+    )
     GROUP BY source
   `);
-}
-
-function sourceHealth(collectors = detectCollectors()) {
-  return buildSourceHealth({
-    collectors,
+  const summary = {
+    eventRows,
     dailyRows: all(`
       SELECT source,
         COUNT(*) AS count,
@@ -1539,29 +1705,40 @@ function sourceHealth(collectors = detectCollectors()) {
       FROM session_usage
       GROUP BY source
     `),
-    eventRows: all(`
-      SELECT source,
-        COUNT(*) AS count,
-        COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens + reasoning_tokens), 0) AS totalTokens,
-        MAX(timestamp) AS latestEventAt
-      FROM token_events
-      GROUP BY source
-    `),
     runs: all(`
       SELECT r.source, r.status, r.message, r.collected_at AS collectedAt
-      FROM collection_runs r
-      JOIN (
-        SELECT source, MAX(id) AS id
-        FROM collection_runs
-        GROUP BY source
-      ) latest ON latest.id = r.id
+      FROM (
+        SELECT MAX(id) AS id FROM collection_runs GROUP BY source
+      ) latest
+      LEFT JOIN collection_runs r ON r.id = latest.id
       ORDER BY r.id DESC
     `)
-  });
+  };
+  // 长消息或过多采集记录不常驻内存，仍可复用原有的小型事件汇总。
+  const bounded = rows => rows.length <= 64 && rows.every(row =>
+    Object.values(row).every(value => typeof value !== 'string' || value.length <= 1024));
+  lastUsageSummary = bounded(eventRows) ? {
+    revision, eventRows,
+    summary: bounded(summary.dailyRows) && bounded(summary.sessionRows) && bounded(summary.runs) ? summary : null
+  } : null;
+  return summary;
 }
 
-function runtimeMetadata() {
-  const counts = databaseCounts();
+function sourceHealth(collectors = detectCollectors(), summary = usageSummary()) {
+  return buildSourceHealth({ collectors, ...summary });
+}
+
+function runtimeMetadata(summary: UsageSummary, latestRun = one(`
+  SELECT source, status, message, collected_at AS collectedAt
+  FROM collection_runs ORDER BY collected_at DESC, id DESC LIMIT 1
+`)) {
+  const countRows = rows => rows.reduce((sum, row) => sum + row.count, 0);
+  const counts = {
+    dailyRows: countRows(summary.dailyRows),
+    sessionRows: countRows(summary.sessionRows),
+    tokenEventRows: countRows(summary.eventRows),
+    collectionRuns: one('SELECT COUNT(*) AS n FROM collection_runs').n
+  };
   const demoMode = demoModeEnabled();
   const coverageGate = lastCoverageGate || defaultCoverageGate(demoMode);
   const dataMode = dataModeFor({
@@ -1580,7 +1757,7 @@ function runtimeMetadata() {
     server: serverSecurityMetadata(),
     counts,
     dataMode,
-    latestCollectionRun: latestCollectionRun(),
+    latestCollectionRun: latestCollectionRun(latestRun),
     collectionCoverageAvailable: true,
     coverageGate
   };
@@ -1604,23 +1781,7 @@ function serverSecurityMetadata() {
   };
 }
 
-function databaseCounts() {
-  return one(`
-    SELECT
-      (SELECT COUNT(*) FROM daily_usage) AS dailyRows,
-      (SELECT COUNT(*) FROM session_usage) AS sessionRows,
-      (SELECT COUNT(*) FROM token_events) AS tokenEventRows,
-      (SELECT COUNT(*) FROM collection_runs) AS collectionRuns
-  `);
-}
-
-function latestCollectionRun() {
-  const row = one(`
-    SELECT source, status, message, collected_at AS collectedAt
-    FROM collection_runs
-    ORDER BY collected_at DESC, id DESC
-    LIMIT 1
-  `);
+function latestCollectionRun(row) {
   if (!row) return null;
   return {
     source: row.source || null,
@@ -1844,83 +2005,7 @@ function demoCollectionCoverage() {
 function buildAutoAttributionContext() {
   const aliasRules = listProjectAliasRules(db);
   const enabledAliasRules = aliasRules.filter(rule => rule.enabled);
-  const rawSessions = all(`
-    SELECT s.device, s.source,
-      s.session_id AS sessionId,
-      s.last_activity AS lastActivity,
-      s.project_path AS projectPath,
-      s.model,
-      s.input_tokens AS inputTokens,
-      s.output_tokens AS outputTokens,
-      s.cache_creation_tokens AS cacheCreationTokens,
-      s.cache_read_tokens AS cacheReadTokens,
-      s.cached_input_tokens AS cachedInputTokens,
-      s.reasoning_output_tokens AS reasoningOutputTokens,
-      s.total_tokens AS totalTokens,
-      s.cost_usd AS costUSD,
-      a.project_alias AS manualProjectAlias,
-      COALESCE(a.task_type, '未分类') AS taskType,
-      COALESCE(a.output_status, '未标注') AS outputStatus,
-      COALESCE(a.work_purpose, '未说明') AS workPurpose,
-      COALESCE(a.work_stage, '未说明') AS workStage,
-      COALESCE(a.value_level, '未评估') AS valueLevel,
-      a.note,
-      a.annotation_source AS annotationSource,
-      a.annotation_confidence AS annotationConfidence,
-      a.annotation_reason AS annotationReason,
-      a.auto_version AS autoVersion,
-      a.auto_run_id AS autoRunId,
-      a.auto_updated_at AS autoUpdatedAt,
-      a.updated_at AS annotationUpdatedAt,
-      o.output_url AS outputUrl,
-      o.output_label AS outputLabel,
-      COALESCE(o.output_type, '未分类') AS outputType,
-      o.updated_at AS outputUpdatedAt
-    FROM session_usage s
-    LEFT JOIN session_annotations a
-      ON a.device = s.device
-      AND a.source = s.source
-      AND a.session_id = s.session_id
-    LEFT JOIN session_outputs o
-      ON o.device = s.device
-      AND o.source = s.source
-      AND o.session_id = s.session_id
-    ORDER BY s.total_tokens DESC
-  `);
-  const sessions = rawSessions.map(s => {
-    const projectPath = normalizeProjectPath(s.projectPath, s.sessionId);
-    const ruleProjectAlias = matchProjectAliasRule(projectPath, enabledAliasRules);
-    const model = s.model || modelFromSessionId(s.sessionId);
-    return attachSessionPricing({
-      ...s,
-      ...DEFAULT_SESSION_ANNOTATION,
-      model,
-      lastActivity: s.lastActivity ? localDateFromTimestamp(s.lastActivity, null) : null,
-      projectPath,
-      projectAlias: s.manualProjectAlias || ruleProjectAlias || null,
-      manualProjectAlias: s.manualProjectAlias || null,
-      ruleProjectAlias,
-      taskType: s.taskType || DEFAULT_SESSION_ANNOTATION.taskType,
-      outputStatus: s.outputStatus || DEFAULT_SESSION_ANNOTATION.outputStatus,
-      workPurpose: s.workPurpose || DEFAULT_SESSION_ANNOTATION.workPurpose,
-      workStage: s.workStage || DEFAULT_SESSION_ANNOTATION.workStage,
-      valueLevel: s.valueLevel || DEFAULT_SESSION_ANNOTATION.valueLevel,
-      note: s.note || null,
-      annotationSource: s.annotationSource || null,
-      annotationConfidence: s.annotationConfidence == null ? null : Number(s.annotationConfidence),
-      annotationReason: s.annotationReason || null,
-      autoVersion: s.autoVersion || null,
-      autoRunId: s.autoRunId || null,
-      autoUpdatedAt: s.autoUpdatedAt || null,
-      attributionQuality: attributionQuality(s.annotationSource, s.annotationConfidence, s.annotationUpdatedAt),
-      annotationUpdatedAt: s.annotationUpdatedAt || null,
-      outputUrl: s.outputUrl || null,
-      outputLabel: s.outputLabel || null,
-      outputType: s.outputType || DEFAULT_SESSION_ANNOTATION.outputType,
-      outputUpdatedAt: s.outputUpdatedAt || null
-    }, model, providerFromSource(s.source), null,
-    s.lastActivity ? localDateFromTimestamp(s.lastActivity, null) : null);
-  });
+  const sessions = readSessionRows().map(row => priceSession(row, enabledAliasRules, null));
   return { sessions, projectAliasRules: aliasRules };
 }
 
@@ -2156,4 +2241,315 @@ function readPackageVersion() {
   } catch {
     return 'unknown';
   }
+}
+
+// 同一轮扫描最多配对一个可信度和一个看板。只在版本仍匹配时复用同步读出的行。
+type SharedRead = {
+  sessions?: ReturnType<typeof readSessionRows>;
+  summary?: UsageSummary;
+  aliasRules?: ReturnType<typeof listProjectAliasRules>;
+};
+type Batch = {
+  scan: Promise<void>;
+  kind: 'summary' | 'data';
+  paired: boolean;
+  revision?: string;
+  rows: SharedRead;
+};
+let pendingBatch: Batch | null = null;
+
+async function readDashboardBatch<T>(kind: Batch['kind'], read: (batch: SharedRead) => T): Promise<T> {
+  let scan = prepareEventSummary();
+  if (!scan && kind === 'data') {
+    // 热命中也会让出主线程。此时若有提交，重新加入分片读取，避免直接同步全扫。
+    await yieldToIO();
+    // 给第二页和末页后的计价各一次机会。更长的窗口也只等这两轮。
+    if (activeLivePages) {
+      await yieldToIO();
+      await yieldToIO();
+    }
+    scan = prepareEventSummary();
+  }
+  if (!scan) return withReadSnapshot(() => read({}));
+
+  let batch = pendingBatch;
+  if (batch?.scan !== scan) {
+    batch = pendingBatch = { scan, kind, paired: false, rows: {} };
+  } else if (batch.kind !== kind && !batch.paired) {
+    batch.paired = true;
+  } else {
+    batch = null;
+  }
+
+  try {
+    await scan;
+  } finally {
+    if (pendingBatch === batch) pendingBatch = null;
+  }
+  // 先交付健康和可信度。看板明细在独立的读事务中加载，等待期间不持有锁。
+  await yieldToIO();
+  if (kind === 'data' && batch?.paired) await yieldToIO();
+  return withReadSnapshot(() => {
+    if (!batch?.paired) return read({});
+    const revision = databaseRevision();
+    if (kind === 'summary') {
+      const result = read(batch.rows);
+      batch.revision = revision;
+      return result;
+    }
+    return read(revision === batch.revision ? batch.rows : {});
+  });
+}
+
+// 只包同步读取。三张表及其版本来自同一个快照，发送响应前释放读锁。
+function withReadSnapshot<T>(read: () => T): T {
+  db.exec('BEGIN');
+  try {
+    const result = read();
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    if (db.isTransaction) db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+function dashboardInputs(collectors: ReturnType<typeof detectCollectors>, now: Date) {
+  // lastActivity 已按天归一。48/72 小时规则在 UTC 零点（含等号）切换。
+  return JSON.stringify([
+    databaseRevision(), localDateFromTimestamp(now.toISOString(), null),
+    now.toISOString().slice(0, 10), now.getTime() % 86400000 === 0,
+    collectors.map(c => [c.configuredRoots.length, c.existingRoots.length])
+  ]);
+}
+
+function sendDashboard(res, etag: string, body: DashboardBody, generatedAt?: string) {
+  const { meta, rows } = body;
+  const current = generatedAt ? {
+    ...meta,
+    coverageBridge: { ...meta.coverageBridge, generatedAt },
+    evidenceFlywheel: { ...meta.evidenceFlywheel, generatedAt },
+    localTrust: { ...meta.localTrust, generatedAt }
+  } : meta;
+  // meta 单独编码，后续各段按生成顺序写入，不拼接整份响应。
+  const header = `{"meta":${JSON.stringify(current)},`;
+  res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', ETag: etag });
+  res.write(header);
+  for (const part of rows) res.write(part);
+  res.end();
+}
+
+// 同一轮配对读取只共享原始行，快照结束即释放。看板和独立归因仍按各自价目计算。
+function readSessionRows() {
+  const statement = db.prepare(`
+    SELECT s.device, s.source,
+      s.session_id AS sessionId,
+      s.last_activity AS lastActivity,
+      s.project_path AS projectPath,
+      s.model,
+      s.input_tokens AS inputTokens,
+      s.output_tokens AS outputTokens,
+      s.cache_creation_tokens AS cacheCreationTokens,
+      s.cache_read_tokens AS cacheReadTokens,
+      s.cached_input_tokens AS cachedInputTokens,
+      s.reasoning_output_tokens AS reasoningOutputTokens,
+      s.total_tokens AS totalTokens,
+      s.cost_usd AS costUSD,
+      a.project_alias AS manualProjectAlias,
+      COALESCE(a.task_type, '未分类') AS taskType,
+      COALESCE(a.output_status, '未标注') AS outputStatus,
+      COALESCE(a.work_purpose, '未说明') AS workPurpose,
+      COALESCE(a.work_stage, '未说明') AS workStage,
+      COALESCE(a.value_level, '未评估') AS valueLevel,
+      a.note,
+      a.annotation_source AS annotationSource,
+      a.annotation_confidence AS annotationConfidence,
+      a.annotation_reason AS annotationReason,
+      a.auto_version AS autoVersion,
+      a.auto_run_id AS autoRunId,
+      a.auto_updated_at AS autoUpdatedAt,
+      a.updated_at AS annotationUpdatedAt,
+      o.output_url AS outputUrl,
+      o.output_label AS outputLabel,
+      COALESCE(o.output_type, '未分类') AS outputType,
+      o.updated_at AS outputUpdatedAt
+    FROM session_usage s
+    LEFT JOIN session_annotations a
+      ON a.device = s.device
+      AND a.source = s.source
+      AND a.session_id = s.session_id
+    LEFT JOIN session_outputs o
+      ON o.device = s.device
+      AND o.source = s.source
+      AND o.session_id = s.session_id
+    ORDER BY s.total_tokens DESC
+  `);
+  // 在读事务内只取列值，事务外按上面的列序直接构造计价输入。
+  statement.setReturnArrays(true);
+  return statement.all();
+}
+
+function priceSession(row, rules, pricingData, trustOnly = false) {
+  if (!Array.isArray(row)) throw new Error('会话列格式异常');
+  const [device, source, sessionId, rawLastActivity, rawProjectPath, rawModel, inputTokens, outputTokens,
+    cacheCreationTokens, cacheReadTokens, cachedInputTokens, reasoningOutputTokens, totalTokens, costUSD,
+    rawManualProjectAlias, taskType, outputStatus, workPurpose, workStage, valueLevel, note, annotationSource,
+    annotationConfidence, annotationReason, autoVersion, autoRunId, autoUpdatedAt, annotationUpdatedAt,
+    outputUrl, outputLabel, outputType, outputUpdatedAt] = row;
+  const projectPath = normalizeProjectPath(rawProjectPath, sessionId);
+  const ruleProjectAlias = matchProjectAliasRule(projectPath, rules);
+  const manualProjectAlias = rawManualProjectAlias || null;
+  const model = rawModel || modelFromSessionId(sessionId);
+  const lastActivity = rawLastActivity ? localDateFromTimestamp(rawLastActivity, null) : null;
+  const session = {
+    device, source, sessionId,
+    lastActivity, projectPath, model,
+    inputTokens, outputTokens,
+    cacheCreationTokens, cacheReadTokens,
+    cachedInputTokens, reasoningOutputTokens,
+    totalTokens, costUSD, manualProjectAlias,
+    taskType: taskType || DEFAULT_SESSION_ANNOTATION.taskType,
+    outputStatus: outputStatus || DEFAULT_SESSION_ANNOTATION.outputStatus,
+    workPurpose: workPurpose || DEFAULT_SESSION_ANNOTATION.workPurpose,
+    workStage: workStage || DEFAULT_SESSION_ANNOTATION.workStage,
+    valueLevel: valueLevel || DEFAULT_SESSION_ANNOTATION.valueLevel,
+    note: note || null,
+    annotationSource: annotationSource || null,
+    annotationConfidence: annotationConfidence == null ? null : Number(annotationConfidence),
+    annotationReason: annotationReason || null,
+    autoVersion: autoVersion || null,
+    autoRunId: autoRunId || null,
+    autoUpdatedAt: autoUpdatedAt || null,
+    annotationUpdatedAt: annotationUpdatedAt || null,
+    outputUrl: outputUrl || null,
+    outputLabel: outputLabel || null,
+    outputType: outputType || DEFAULT_SESSION_ANNOTATION.outputType,
+    outputUpdatedAt: outputUpdatedAt || null,
+    projectAlias: manualProjectAlias || ruleProjectAlias || null,
+    attributionQuality: attributionQuality(annotationSource, annotationConfidence, annotationUpdatedAt),
+    ruleProjectAlias
+  };
+  const provider = providerFromSource(source);
+  // 可信度只按是否有定价做归因，不展示单价或成本。缺模型时保留完整的模型回退规则。
+  if (trustOnly && model) {
+    return Object.assign(session, { pricingStatus: trustPriceStatus(model, provider, lastActivity) });
+  }
+  return attachSessionPricing(session, model, provider, pricingData, lastActivity || null);
+}
+
+let pendingEvents: Promise<void> | null = null;
+
+// 所有入口共享一次冷读。只发布带版本的事件小计，其余表仍在各请求的读事务内取数并校验版本。
+function prepareEventSummary() {
+  if (activeCollection) requestedDuringCollection = true;
+  if (pendingEvents) return pendingEvents;
+  const initial = databaseRevision();
+  if (lastUsageSummary?.revision === initial) return null;
+  pendingEvents = (async () => {
+    await yieldToIO();
+    // 分两级定位下一个键，避免每次从设备起点扫描已处理的来源。
+    const keys = 'SELECT device, source, session_id, instr(device, char(0)) OR instr(source, char(0)) AS invalid FROM token_events';
+    const nextDevice = db.prepare(`${keys} WHERE device > ? ORDER BY device, source, session_id LIMIT 1`);
+    const nextSource = db.prepare(`${keys} WHERE device = ? AND source > ? ORDER BY source, session_id LIMIT 1`);
+    const range = 'FROM token_events WHERE device = ? AND source = ? AND session_id > ?';
+    // 会话索引只提供切点。合计始终来自事件表，缺失会话的事件由相邻区间或尾段覆盖。
+    const boundary = db.prepare(`
+      SELECT session_id AS id FROM session_usage
+      WHERE device = ? AND source = ? AND session_id > ? ORDER BY session_id LIMIT 1 OFFSET 31
+    `);
+    const prepareRanges = (knownLatest: boolean) => {
+      const sql = `
+        SELECT COUNT(*) AS count, ${knownLatest ? 'NULL' : 'MAX(timestamp)'} AS latestEventAt,
+          SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens + reasoning_tokens) AS totalTokens
+        ${range}`;
+      return { slice: db.prepare(sql + ' AND session_id <= ?'), tail: db.prepare(sql) };
+    };
+    const withTime = prepareRanges(false);
+    const countsOnly = prepareRanges(true);
+    // 排序保持 SQLite BINARY 的 UTF-8 字节顺序。
+    const compare = (a: string, b: string) => Buffer.compare(Buffer.from(a), Buffer.from(b));
+    // 首次变化立即重读。连续变化先合并写入，再给分片一次机会，避免直接阻塞请求。
+    const first = databaseRevision();
+    retry: for (let attempt = first === initial ? 0 : 1; attempt < 3; attempt++) {
+      let version = attempt === 0 ? first : databaseRevision();
+      if (attempt === 2) {
+        // 只在最后一次重试前合并突发提交。等待中还有写入时再等一轮，持续写入也有上限。
+        for (let i = 0; i < 2; i++) {
+          await delay(32);
+          const current = databaseRevision();
+          if (current === version) break;
+          version = current;
+        }
+      }
+      if (lastUsageSummary?.revision === version) return;
+      const totals = new Map<string, { source: string; count: number; totalTokens: number; latestEventAt: string }>();
+      // 时间索引首行已经证明该来源的最大时间。其余来源仍逐段求 MAX。
+      const newest = one('SELECT source, timestamp FROM token_events ORDER BY timestamp DESC LIMIT 1');
+      let pair = one(`${keys} ORDER BY device, source, session_id LIMIT 1`);
+      const pairs = [];
+      while (pair) {
+        const { device, source, session_id } = pair;
+        if (pair.invalid || typeof device !== 'string' || typeof source !== 'string' || source.length > 1024
+          || typeof session_id !== 'string' || !session_id) return;
+        pairs.push({ device, source });
+        if (pairs.length > 64) return;
+        pair = nextSource.get(device, source) ?? nextDevice.get(device);
+      }
+      let start = performance.now();
+      for (const { device, source } of pairs) {
+        const row = totals.get(source) ?? { source, count: 0, totalTokens: 0, latestEventAt: '' };
+        totals.set(source, row);
+        const latest = newest?.source === source && typeof newest.timestamp === 'string' ? newest.timestamp : null;
+        const { slice, tail } = latest === null ? withTime : countsOnly;
+        let after = '';
+        for (;;) {
+          // 索引只定位边界，同一会话完整计入左侧。让出主线程前已关闭游标，未持有事务。
+          const end = boundary.get(device, source, after)?.id;
+          if (end !== undefined && (typeof end !== 'string' || compare(end, after) <= 0)) return;
+          const part = end ? slice.get(device, source, after, end) : tail.get(device, source, after);
+          if (part.count) {
+            row.count += Number(part.count);
+            row.totalTokens += Number(part.totalTokens);
+            const time = latest ?? part.latestEventAt;
+            if (!Number.isSafeInteger(row.totalTokens) || typeof time !== 'string'
+              || time.length > 1024) return;
+            if (compare(time, row.latestEventAt) > 0) row.latestEventAt = time;
+          }
+          // 采集按来源提交。竞争时缩短分片，尽早发现版本变化，避免继续计算失效的小计。
+          if (performance.now() - start >= (activeCollection ? 2 : 5)) {
+            await yieldToIO();
+            if (version !== databaseRevision()) continue retry;
+            start = performance.now();
+          }
+          if (!end) break;
+          after = String(end);
+        }
+      }
+      if (version !== databaseRevision()) continue;
+      const eventRows = [...totals.values()].sort((a, b) => compare(a.source, b.source));
+      lastUsageSummary = { revision: version, eventRows, summary: null };
+      return;
+    }
+  })().finally(() => { pendingEvents = null; });
+  return pendingEvents;
+}
+
+// 时间索引定位切点。相同时间戳一次读完，后一页排除整个切点，保持原 SQL 的并列顺序。
+function livePage(since: string, before: string | null, slice: boolean, rows?: LiveRows, totalsOnly = false) {
+  let cut: string | null = null;
+  if (slice) {
+    const edge = db.prepare(`
+      SELECT timestamp FROM token_events
+      WHERE timestamp >= ? ${before ? 'AND timestamp < ?' : ''}
+      ORDER BY timestamp DESC LIMIT 1 OFFSET 16383
+    `).get(...(before ? [since, before] : [since]))?.timestamp;
+    if (typeof edge === 'string' && edge > since && (!before || edge < before)
+      && !edge.includes('\0') && !edge.includes('\uFFFD')) cut = edge;
+  }
+  return { rows: liveEventRows(cut ?? since, before ?? undefined, rows, totalsOnly), before: cut };
+}
+
+function trustPriceStatus(model, provider, lastActivity) {
+  const price = resolveOfficialPricing(model, provider, null, lastActivity || null);
+  return price?.priced ? 'priced' : price?.unavailableReason ? 'unpriced' : 'unknown-model';
 }

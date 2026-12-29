@@ -2093,8 +2093,34 @@ export async function loadPricing(cachePath: string | null = null): Promise<Pric
   };
 }
 
-export function calculateCost(model, tokens, _pricingData = null, provider = null, usageDate = null) {
-  return calculateOfficialCost(model, tokens, { provider, pricingData: _pricingData, usageDate }).totalUSD;
+export function calculateCost(model, tokens, pricingData = null, provider = null, usageDate = null) {
+  return calculateResolvedCost(resolveOfficialPricing(model, provider, pricingData, usageDate), tokens);
+}
+
+export function calculateResolvedCost(pricing: ReturnType<typeof resolveOfficialPricing>, tokens: TokenInput) {
+  if (!pricing?.priced) return 0;
+  return tokenCost(normalizeTokens(tokens), calculationRates(pricing));
+}
+
+function calculationRates(pricing, ttl = undefined) {
+  const mode = pricing.provider === 'anthropic' ? normalizeAnthropicCacheWriteTtl(ttl) : '5m';
+  return ratesForCalculation(pricing.ratesPerMTok, pricing.provider, mode);
+}
+
+// 实时窗口和采集只取总价。与详细报价共用相同的归一化、费率和浮点加法顺序。
+function tokenCost(normalizedTokens, rates, parts?: Record<string, number>) {
+  const outputTokens = normalizedTokens.output + normalizedTokens.reasoning;
+  const inputUSD = costPart(normalizedTokens.input, rates.input);
+  const cachedInputUSD = costPart(normalizedTokens.cacheRead, rates.cachedInput);
+  const cacheWriteUSD = costPart(normalizedTokens.cacheWrite, rates.cacheWrite);
+  const outputUSD = costPart(outputTokens, rates.output);
+  if (parts) {
+    parts.inputUSD = inputUSD;
+    parts.cachedInputUSD = cachedInputUSD;
+    parts.cacheWriteUSD = cacheWriteUSD;
+    parts.outputUSD = outputUSD;
+  }
+  return inputUSD + cachedInputUSD + cacheWriteUSD + outputUSD;
 }
 
 export function calculateOfficialCost(model, tokens: TokenInput = {}, options: PricingOptions = {}) {
@@ -2116,13 +2142,9 @@ export function calculateOfficialCost(model, tokens: TokenInput = {}, options: P
     };
   }
 
-  const cacheWriteMode = normalizeAnthropicCacheWriteTtl(options.anthropicCacheWriteTtl);
-  const rates = ratesForCalculation(pricing.ratesPerMTok, pricing.provider, cacheWriteMode);
-  const outputTokens = normalizedTokens.output + normalizedTokens.reasoning;
-  const inputUSD = costPart(normalizedTokens.input, rates.input);
-  const cachedInputUSD = costPart(normalizedTokens.cacheRead, rates.cachedInput);
-  const cacheWriteUSD = costPart(normalizedTokens.cacheWrite, rates.cacheWrite);
-  const outputUSD = costPart(outputTokens, rates.output);
+  const rates = calculationRates(pricing, options.anthropicCacheWriteTtl);
+  const parts = { inputUSD: 0, cachedInputUSD: 0, cacheWriteUSD: 0, outputUSD: 0 };
+  const totalUSD = tokenCost(normalizedTokens, rates, parts);
 
   return {
     model: canonicalModelName(normalizeModelId(model)),
@@ -2133,19 +2155,14 @@ export function calculateOfficialCost(model, tokens: TokenInput = {}, options: P
     reason: null,
     tokens: normalizedTokens,
     ratesPerMTok: rates,
-    parts: {
-      inputUSD,
-      cachedInputUSD,
-      cacheWriteUSD,
-      outputUSD
-    },
-    totalUSD: inputUSD + cachedInputUSD + cacheWriteUSD + outputUSD,
+    parts,
+    totalUSD,
     source: pricing.source,
     note: pricing.note || null
   };
 }
 
-// 解析结果记忆化:同一价格表下 (模型, 供应商, 用量日期) 的解析结果恒定,重复调用直接查缓存。
+// 同一价格表按模型和供应商缓存匹配条目。生效档仍由每次调用的用量日期决定。
 // 热路径是 /api/data 对数百行 daily/sessions 逐行定价,原先每行都对全价表 slice+sort,是主要耗时。
 const officialPricingCache = new WeakMap<PricingData, Map<string, ReturnType<typeof resolveOfficialPricingFromTable>>>();
 // pricingData 为空时走内置静态表,无对象键可用,用模块级 Map 承接(表内容进程内不变)。
@@ -2174,12 +2191,12 @@ function sortedPricingTable(pricingData: PricingData | null): OfficialRate[] {
   return sorted;
 }
 
-function resolveOfficialPricingFromTable(normalized: string, provider: string | null, pricingData: PricingData | null, usageDate: string | null) {
+function resolveOfficialPricingFromTable(normalized: string, provider: string | null, pricingData: PricingData | null) {
   const candidates = modelCandidates(normalized, provider);
   const sorted = sortedPricingTable(pricingData);
 
   for (const rate of sorted) {
-    if (matchesRate(rate, candidates)) return applyRateSchedule(rate, usageDate);
+    if (matchesRate(rate, candidates)) return rate;
   }
 
   return null;
@@ -2198,13 +2215,13 @@ export function resolveOfficialPricing(model, provider: string | null = null, pr
     })();
   }
 
-  const cacheKey = `${normalized}\u0000${provider ?? ''}\u0000${usageDate ?? ''}`;
+  const cacheKey = `${normalized}\u0000${provider ?? ''}`;
   let resolved = cache.get(cacheKey);
   if (resolved === undefined) {
-    resolved = resolveOfficialPricingFromTable(normalized, provider, pricingData, usageDate);
+    resolved = resolveOfficialPricingFromTable(normalized, provider, pricingData);
     cache.set(cacheKey, resolved);
   }
-  return resolved;
+  return resolved ? applyRateSchedule(resolved, usageDate) : null;
 }
 
 export function officialPricingMetadata(rows: PricingRow[] = [], pricingData: PricingData | null = null) {
@@ -2669,5 +2686,6 @@ function normalizeModelSeparators(id) {
 export function attachSessionPricing(row: PricingRow, model = row?.model, provider: string | null = null, pricingData: PricingData | null = null, usageDate: string | null = null) {
   const priced = attachOfficialPricing(row, model, provider, pricingData, usageDate);
   const stored = Number(row?.costUSD ?? row?.cost_usd);
-  return Number.isFinite(stored) && stored > 0 ? { ...priced, costUSD: stored } : priced;
+  if (Number.isFinite(stored) && stored > 0) priced.costUSD = stored;
+  return priced;
 }

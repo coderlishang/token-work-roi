@@ -1,5 +1,5 @@
 import { localDateFromTimestamp } from './collectors/utils.ts';
-import { calculateOfficialCost, resolveOfficialPricing, type PricingData } from './pricing.ts';
+import { calculateResolvedCost, calculateOfficialCost, resolveOfficialPricing, type PricingData } from './pricing.ts';
 import { providerFromSource } from './provider.ts';
 
 const DEFAULT_WINDOW_MINUTES = 15;
@@ -44,6 +44,8 @@ interface LiveCollectionState {
 interface BuildLiveSnapshotInput {
   sessions?: InputRecord[];
   tokenEvents?: InputRecord[];
+  packedPrefix?: { window: ReturnType<typeof compactLiveWindow>; since: number };
+  normalizedEvents?: ReturnType<typeof normalizeLiveEvents>;
   runs?: InputRecord[];
   budgetProfiles?: InputRecord[];
   now?: Date | string | number;
@@ -73,31 +75,56 @@ export function buildLiveSnapshot({
   refreshIntervalSeconds = 60,
   autoCollectEnabled = false,
   demoMode = false,
-  pricingData = null
+  pricingData = null,
+  packedPrefix = null,
+  normalizedEvents = normalizeLiveEvents(tokenEvents, pricingData)
 }: BuildLiveSnapshotInput = {}) {
   const nowMs = new Date(now).getTime();
   windowMinutes = Math.max(1, positiveNumber(windowMinutes, DEFAULT_WINDOW_MINUTES));
   const windowMs = windowMinutes * 60 * 1000;
   const sinceMs = nowMs - windowMs;
-  const normalizedEvents = tokenEvents
-    .map(event => normalizeEvent(event, pricingData))
-    .filter(row => row.model !== '<synthetic>' || row.totalTokens > 0);
+
   const normalizedSessions = sessions
     .map(session => normalizeSession(session, pricingData))
     .filter(row => row.model !== '<synthetic>' || row.totalTokens > 0);
-  const recentEvents = normalizedEvents
-    .filter(event => event.timestampMs >= sinceMs && event.timestampMs <= nowMs);
   const recentSessions = normalizedSessions
-    .filter(session => session.lastActivityMs >= sinceMs && session.lastActivityMs <= nowMs);
-
-  // Session totals are cumulative. Once event history exists, an empty current
-  // window must stay empty instead of turning a whole session into recent use.
-  const hasEventHistory = normalizedEvents.length > 0 || dateMs(latestEventAt) > 0;
-  const metricRows = recentEvents.length
-    ? recentEvents
-    : hasEventHistory ? [] : recentSessions;
-  const sourceRows = aggregate(metricRows, 'source');
-  const modelRows = aggregateModels(metricRows, pricingData)
+    .filter(row => row.lastActivityMs >= sinceMs && row.lastActivityMs <= nowMs);
+  // 预算可有独立的窗口和过滤条件，保留完整行供各预算使用。
+  if (packedPrefix && budgetProfiles.length) {
+    normalizedEvents = packedPrefix.window.read(packedPrefix.since).concat(normalizedEvents);
+    packedPrefix = null;
+  }
+  const sources = sourceAccumulator();
+  const models = modelAccumulator(pricingData);
+  const pulse = pulseAccumulator(nowMs, windowMinutes);
+  const advice = adviceAccumulator(recentSessions, nowMs);
+  const totals = emptyTotals();
+  const recentEvents: InputRecord[] = [];
+  let requestCount = 0;
+  // 紧凑前缀的尾行只在当前回调内有效。各指标按同一原始顺序累加，只有明细需要保留。
+  const add = (row, isEvent: boolean) => {
+    requestCount++;
+    addTotals(totals, row);
+    sources.add(row);
+    models.add(row);
+    pulse.add(row);
+    advice.add(row, isEvent);
+  };
+  const addEvent = row => {
+    if (row.timestampMs >= sinceMs && row.timestampMs <= nowMs) {
+      if (requestCount < 25) recentEvents.push(stripRuntimeFields(row));
+      add(row, true);
+    }
+  };
+  const prefixCount = packedPrefix?.window.visit(packedPrefix.since, addEvent) ?? 0;
+  for (const row of normalizedEvents) addEvent(row);
+  const eventCount = requestCount;
+  const tokenEventCount = normalizedEvents.length + prefixCount;
+  // 已有事件历史时，空窗口不得退回到累计会话用量。
+  const hasEventHistory = tokenEventCount > 0 || dateMs(latestEventAt) > 0;
+  if (!hasEventHistory) for (const row of recentSessions) add(row, false);
+  const sourceRows = sources.finish();
+  const modelRows = models.finish()
     .filter(row => row.key !== '<synthetic>' && number(row.totalTokens) > 0);
   const activeSessions = recentSessions
     .filter(session => session.model !== '<synthetic>')
@@ -114,8 +141,6 @@ export function buildLiveSnapshot({
       costUSD: session.costUSD
     }));
 
-  const totals = sumRows(metricRows);
-  const requestCount = recentEvents.length || (!hasEventHistory ? recentSessions.length : 0);
   const cacheDenominator = totals.inputTokens + totals.cacheReadTokens + totals.cacheCreationTokens;
 
   const budgetWindows = buildBudgetWindows({
@@ -141,24 +166,20 @@ export function buildLiveSnapshot({
       burnRateTokensPerHour: Math.round((totals.totalTokens / windowMinutes) * 60),
       cacheHitRate: cacheDenominator ? (totals.cacheReadTokens / cacheDenominator) * 100 : 0
     },
-    pulse: buildPulseWindow({
-      rows: metricRows,
-      nowMs,
-      windowMinutes
-    }),
-    adviceContext: buildLiveAdviceContext(metricRows, recentSessions, nowMs, recentEvents.length > 0),
+    pulse: pulse.finish(requestCount),
+    adviceContext: advice.finish(eventCount > 0),
     activeSessions,
     bySource: sourceRows,
     byModel: modelRows,
     budgetWindows,
-    recentEvents: recentEvents.slice(0, 25).map(stripRuntimeFields),
+    recentEvents,
     latestRun: runs[0] || null
   };
   const freshness = buildLiveDataFreshness({
     nowMs,
     recentTokenTotal: totals.totalTokens,
-    recentEventCount: recentEvents.length,
-    tokenEventCount: normalizedEvents.length,
+    recentEventCount: eventCount,
+    tokenEventCount,
     latestEventAt,
     latestCollectionRunAt,
     collectionState,
@@ -466,30 +487,48 @@ function liveAdviceContext(snapshot: LiveSnapshotInput = {}) {
   };
 }
 
-function buildLiveAdviceContext(rows = [], recentSessions = [], nowMs = Date.now(), hasEventRows = true) {
+function adviceAccumulator(recentSessions: InputRecord[], nowMs: number) {
   const metadataBySession = new Map(recentSessions.map(session => [
     [session.device || '', session.source || '', session.sessionId || ''].join('::'),
     session
   ]));
   const sessions = new Map();
-  for (const row of rows) {
+  const byId = new Map();
+  let cachedKeys = 0;
+  const add = (row, isEvent: boolean) => {
     const sessionId = String(row?.sessionId || '').trim();
-    if (!sessionId || sessionId === 'unknown-session') continue;
-    const key = [row.device || '', row.source || '', sessionId].join('::');
-    const metadata = metadataBySession.get(key) || {};
-    const current = sessions.get(key) || {
-      sessionId,
-      source: row.source || 'unknown',
-      model: row.model || 'unknown',
-      projectPath: metadata.projectPath || null,
-      totalTokens: 0,
-      recentTokens: 0,
-      recentEvents: 0,
-      latestActivityMs: 0
-    };
+    if (!sessionId || sessionId === 'unknown-session') return;
+    // 同一会话可能由两台设备交替上报。两种归属都核对完整字段，共享原有的 100 项上限。
+    const first = byId.get(sessionId);
+    const other = first?.alternate;
+    let current = first && first.device === row.device && first.source === row.source ? first.session
+      : other && other.device === row.device && other.source === row.source ? other.session : null;
+    if (!current) {
+      const key = [row.device || '', row.source || '', sessionId].join('::');
+      current = sessions.get(key);
+      if (!current) {
+        current = {
+          sessionId,
+          source: row.source || 'unknown',
+          model: row.model || 'unknown',
+          projectPath: metadataBySession.get(key)?.projectPath || null,
+          totalTokens: 0,
+          recentTokens: 0,
+          recentEvents: 0,
+          latestActivityMs: 0
+        };
+        sessions.set(key, current);
+      }
+      if (cachedKeys < 100 && !first?.alternate) {
+        const entry = { device: row.device, source: row.source, session: current, alternate: null };
+        if (first) first.alternate = entry;
+        else byId.set(sessionId, entry);
+        cachedKeys++;
+      }
+    }
     current.totalTokens += number(row.totalTokens);
     const activityMs = number(row.timestampMs ?? row.lastActivityMs);
-    if (hasEventRows && activityMs >= nowMs - ADVICE_FOCUS_WINDOW_MS && activityMs <= nowMs) {
+    if (isEvent && activityMs >= nowMs - ADVICE_FOCUS_WINDOW_MS && activityMs <= nowMs) {
       current.recentTokens += number(row.totalTokens);
       current.recentEvents += 1;
     }
@@ -498,22 +537,24 @@ function buildLiveAdviceContext(rows = [], recentSessions = [], nowMs = Date.now
       current.source = row.source || current.source;
       current.model = row.model || current.model;
     }
-    sessions.set(key, current);
-  }
-  const ranked = Array.from(sessions.values())
-    .sort((a, b) => hasEventRows
-      ? b.recentTokens - a.recentTokens || b.latestActivityMs - a.latestActivityMs || b.totalTokens - a.totalTokens
-      : b.totalTokens - a.totalTokens || b.latestActivityMs - a.latestActivityMs);
-  return {
-    sessionCount: ranked.length,
-    topSession: ranked[0] || null,
-    parallelSessions: hasEventRows
-      ? ranked.filter(session => (
-        session.recentEvents > 0
-        && session.latestActivityMs >= nowMs - PARALLEL_SESSION_WINDOW_MS
-      ))
-      : []
   };
+  const finish = (hasEventRows) => {
+    const ranked = Array.from(sessions.values())
+      .sort((a, b) => hasEventRows
+        ? b.recentTokens - a.recentTokens || b.latestActivityMs - a.latestActivityMs || b.totalTokens - a.totalTokens
+        : b.totalTokens - a.totalTokens || b.latestActivityMs - a.latestActivityMs);
+    return {
+      sessionCount: ranked.length,
+      topSession: ranked[0] || null,
+      parallelSessions: hasEventRows
+        ? ranked.filter(session => (
+          session.recentEvents > 0
+          && session.latestActivityMs >= nowMs - PARALLEL_SESSION_WINDOW_MS
+        ))
+        : []
+    };
+  };
+  return { add, finish };
 }
 
 function joinEvidence(primary, extra) {
@@ -693,7 +734,7 @@ function calculateLiveCost(model, tokens, totalTokens, provider, pricingData, us
   return calculateOfficialCost(model, effectiveTokens, { provider, pricingData, usageDate }).totalUSD;
 }
 
-function normalizeEvent(event, pricingData) {
+function normalizeEvent(event) {
   const timestamp = event.timestamp || event.createdAt || event.created_at || null;
   const inputTokens = number(event.inputTokens ?? event.input_tokens);
   const outputTokens = number(event.outputTokens ?? event.output_tokens);
@@ -701,37 +742,10 @@ function normalizeEvent(event, pricingData) {
   const cacheCreationTokens = number(event.cacheCreationTokens ?? event.cache_creation_tokens);
   const reasoningTokens = number(event.reasoningTokens ?? event.reasoning_tokens);
   const model = event.model || 'unknown';
-  const costUSD = number(event.costUSD ?? event.cost_usd)
-    || calculateOfficialCost(model, {
-      input: inputTokens,
-      output: outputTokens,
-      cacheRead: cacheReadTokens,
-      cacheWrite: cacheCreationTokens,
-      reasoning: reasoningTokens
-    }, {
-      provider: providerFromSource(event.source),
-      pricingData,
-      // 仅有时间表档的模型（如 gpt-5.4-mini）必须按事件本地日期取档,否则窗口成本恒为 0
-      usageDate: localDateFromTimestamp(timestamp, null)
-    }).totalUSD;
-  return {
-    eventId: event.eventId || event.event_id || null,
-    device: event.device || '',
-    source: event.source || 'unknown',
-    sessionId: event.sessionId || event.session_id || 'unknown-session',
-    timestamp,
-    timestampMs: dateMs(timestamp),
-    model,
-    inputTokens,
-    outputTokens,
-    cacheReadTokens,
-    cacheCreationTokens,
-    reasoningTokens,
-    totalTokens: inputTokens + outputTokens + cacheReadTokens + cacheCreationTokens + reasoningTokens,
-    costUSD,
-    toolCategory: event.toolCategory || event.tool_category || null,
-    fileExtension: event.fileExtension || event.file_extension || null
-  };
+  const costUSD = number(event.costUSD ?? event.cost_usd);
+  return liveEvent(event.eventId || event.event_id, event.device, event.source, event.sessionId || event.session_id,
+    timestamp, model, inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, reasoningTokens,
+    event.toolCategory || event.tool_category, event.fileExtension || event.file_extension, costUSD);
 }
 
 function budgetEvidence(window) {
@@ -747,62 +761,75 @@ function budgetEvidence(window) {
   return pieces.join(' · ');
 }
 
-function aggregate(rows, field) {
+function sourceAccumulator() {
   const byKey = new Map();
-  for (const row of rows) {
-    const key = row[field] || 'unknown';
-    if (!byKey.has(key)) {
-      byKey.set(key, { key, sessions: new Set(), requests: 0, totalTokens: 0, costUSD: 0 });
+  const add = row => {
+    const key = row.source || 'unknown';
+    let target = byKey.get(key);
+    if (!target) {
+      target = { key, sessions: new Set(), requests: 0, totalTokens: 0, costUSD: 0 };
+      byKey.set(key, target);
     }
-    const target = byKey.get(key);
     target.sessions.add(row.sessionId);
     target.requests += 1;
     target.totalTokens += row.totalTokens;
     target.costUSD += row.costUSD;
-  }
-  return [...byKey.values()]
-    .map(row => ({
-      key: row.key,
-      sessions: row.sessions.size,
-      requests: row.requests,
-      totalTokens: row.totalTokens,
-      costUSD: row.costUSD
-    }))
-    .sort((a, b) => b.totalTokens - a.totalTokens)
-    .slice(0, 10);
+  };
+  const finish = () => {
+    return [...byKey.values()]
+      .map(row => ({
+        key: row.key,
+        sessions: row.sessions.size,
+        requests: row.requests,
+        totalTokens: row.totalTokens,
+        costUSD: row.costUSD
+      }))
+      .sort((a, b) => b.totalTokens - a.totalTokens)
+      .slice(0, 10);
+  };
+  return { add, finish };
 }
 
 // 模型维度聚合:同一模型不同写法(点/横杠/API 名)按官方价条目归并,行键取组内按写法汇总 totalTokens 最大的原始写法
-function aggregateModels(rows, pricingData) {
+function modelAccumulator(pricingData) {
   const byGroup = new Map();
-  for (const row of rows) {
-    const group = resolveOfficialPricing(row.model, null, pricingData)?.model || row.model || 'unknown';
-    let target = byGroup.get(group);
+  // 每个原始拼写只解析一次，组内仍逐行累计，保持相同票数时的首次出现顺序。
+  const bySpelling = new Map();
+  const add = row => {
+    let target = bySpelling.get(row.model);
     if (!target) {
-      byGroup.set(group, { keySums: new Map(), sessions: new Set(), requests: 0, totalTokens: 0, costUSD: 0 });
+      const group = resolveOfficialPricing(row.model, null, pricingData)?.model || row.model || 'unknown';
       target = byGroup.get(group);
+      if (!target) {
+        target = { group, keySums: new Map(), sessions: new Set(), requests: 0, totalTokens: 0, costUSD: 0 };
+        byGroup.set(group, target);
+      }
+      bySpelling.set(row.model, target);
     }
     target.sessions.add(row.sessionId);
     target.requests += 1;
     target.totalTokens += row.totalTokens;
     target.costUSD += row.costUSD;
-    const spelling = row.model || group;
+    const spelling = row.model || target.group;
     target.keySums.set(spelling, (target.keySums.get(spelling) || 0) + number(row.totalTokens));
-  }
-  return [...byGroup.values()]
-    .map(({ keySums, sessions, requests, totalTokens, costUSD }) => {
-      let key = '';
-      let max = -1;
-      for (const [spelling, tokens] of keySums) {
-        if (tokens > max) { max = tokens; key = spelling; }
-      }
-      return { key, sessions: sessions.size, requests, totalTokens, costUSD };
-    })
-    .sort((a, b) => b.totalTokens - a.totalTokens)
-    .slice(0, 10);
+  };
+  const finish = () => {
+    return [...byGroup.values()]
+      .map(({ keySums, sessions, requests, totalTokens, costUSD }) => {
+        let key = '';
+        let max = -1;
+        for (const [spelling, tokens] of keySums) {
+          if (tokens > max) { max = tokens; key = spelling; }
+        }
+        return { key, sessions: sessions.size, requests, totalTokens, costUSD };
+      })
+      .sort((a, b) => b.totalTokens - a.totalTokens)
+      .slice(0, 10);
+  };
+  return { add, finish };
 }
 
-function buildPulseWindow({ rows = [], nowMs = Date.now(), windowMinutes = DEFAULT_WINDOW_MINUTES } = {}) {
+function pulseAccumulator(nowMs, windowMinutes) {
   const safeWindowMinutes = Math.max(1, Number(windowMinutes) || DEFAULT_WINDOW_MINUTES);
   const windowMs = safeWindowMinutes * 60 * 1000;
   const startMs = nowMs - windowMs;
@@ -827,9 +854,9 @@ function buildPulseWindow({ rows = [], nowMs = Date.now(), windowMinutes = DEFAU
   const activityBucketMs = activityBucketMinutes * 60 * 1000;
   const activityBuckets = new Set();
 
-  for (const row of rows) {
+  const add = row => {
     const timestampMs = row.timestampMs ?? row.lastActivityMs ?? 0;
-    if (!timestampMs || timestampMs < startMs || timestampMs > nowMs) continue;
+    if (!timestampMs || timestampMs < startMs || timestampMs > nowMs) return;
     const chartIndex = Math.min(chartBucketCount - 1, Math.max(0, Math.floor((timestampMs - startMs) / chartBucketMs)));
     chartBuckets[chartIndex].inputTokens += number(row.inputTokens);
     chartBuckets[chartIndex].outputTokens += number(row.outputTokens);
@@ -839,44 +866,49 @@ function buildPulseWindow({ rows = [], nowMs = Date.now(), windowMinutes = DEFAU
     chartBuckets[chartIndex].requests += 1;
     const activityIndex = Math.max(0, Math.floor((timestampMs - startMs) / activityBucketMs));
     activityBuckets.add(activityIndex);
-  }
+  };
+  const finish = (requestCount) => {
+    const activeMinutes = Math.min(safeWindowMinutes, activityBuckets.size * activityBucketMinutes);
+    const utilization = safeWindowMinutes ? activeMinutes / safeWindowMinutes : 0;
 
-  const activeMinutes = Math.min(safeWindowMinutes, activityBuckets.size * activityBucketMinutes);
-  const utilization = safeWindowMinutes ? activeMinutes / safeWindowMinutes : 0;
+    return {
+      windowMinutes: safeWindowMinutes,
+      windowHours: safeWindowMinutes / 60,
+      requestCount,
+      timeline: chartBuckets,
+      agent: {
+        activeMinutes,
+        activeHours: activeMinutes / 60,
+        utilization,
+        utilizationPercent: utilization * 100,
+        bucketMinutes: activityBucketMinutes
+      }
+    };
+  };
+  return { add, finish };
+}
 
+function emptyTotals() {
   return {
-    windowMinutes: safeWindowMinutes,
-    windowHours: safeWindowMinutes / 60,
-    requestCount: rows.length,
-    timeline: chartBuckets,
-    agent: {
-      activeMinutes,
-      activeHours: activeMinutes / 60,
-      utilization,
-      utilizationPercent: utilization * 100,
-      bucketMinutes: activityBucketMinutes
-    }
+    inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0,
+    reasoningTokens: 0, totalTokens: 0, costUSD: 0
   };
 }
 
+function addTotals(sum, row) {
+  sum.inputTokens += row.inputTokens;
+  sum.outputTokens += row.outputTokens;
+  sum.cacheReadTokens += row.cacheReadTokens;
+  sum.cacheCreationTokens += row.cacheCreationTokens;
+  sum.reasoningTokens += row.reasoningTokens;
+  sum.totalTokens += row.totalTokens;
+  sum.costUSD += row.costUSD;
+}
+
 function sumRows(rows) {
-  return rows.reduce((sum, row) => ({
-    inputTokens: sum.inputTokens + row.inputTokens,
-    outputTokens: sum.outputTokens + row.outputTokens,
-    cacheReadTokens: sum.cacheReadTokens + row.cacheReadTokens,
-    cacheCreationTokens: sum.cacheCreationTokens + row.cacheCreationTokens,
-    reasoningTokens: sum.reasoningTokens + row.reasoningTokens,
-    totalTokens: sum.totalTokens + row.totalTokens,
-    costUSD: sum.costUSD + row.costUSD
-  }), {
-    inputTokens: 0,
-    outputTokens: 0,
-    cacheReadTokens: 0,
-    cacheCreationTokens: 0,
-    reasoningTokens: 0,
-    totalTokens: 0,
-    costUSD: 0
-  });
+  const sum = emptyTotals();
+  for (const row of rows) addTotals(sum, row);
+  return sum;
 }
 
 function stripRuntimeFields(row) {
@@ -897,7 +929,7 @@ function sanitizeCollectionState(state) {
 }
 
 function dateMs(value) {
-  const ms = new Date(value || 0).getTime();
+  const ms = typeof value === 'string' && value ? Date.parse(value) : new Date(value || 0).getTime();
   return Number.isFinite(ms) ? ms : 0;
 }
 
@@ -980,13 +1012,277 @@ function formatInt(value) {
   return Math.round(Number(value || 0)).toLocaleString('en-US');
 }
 
+const bucketLabelFormatter = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false
+});
+
 function formatBucketLabel(ms) {
   const date = new Date(ms);
   if (Number.isNaN(date.getTime())) return '';
-  return new Intl.DateTimeFormat('zh-CN', {
-    timeZone: 'Asia/Shanghai',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false
-  }).format(date);
+  return bucketLabelFormatter.format(date);
+}
+
+export function prepareLiveEvents(events: Iterable<InputRecord>) {
+  const rows: ReturnType<typeof normalizeEvent>[] = [];
+  for (const event of events) {
+    const row = normalizeEvent(event);
+    if (row.model !== '<synthetic>' || row.totalTokens > 0) rows.push(row);
+  }
+  return rows;
+}
+
+// 复用本批行对象。只有本次新读取的数据才在读事务结束后补齐时间和成本。
+export function priceLiveEvents(rows: ReturnType<typeof prepareLiveEvents>, pricingData: PricingData | null) {
+  // 时间相邻的事件往往同源同模型。只保留本次同步计价最近两种报价，跨日重新解析。
+  let previous: { model: string; source: string; date: string | null; price: ReturnType<typeof resolveOfficialPricing> } | undefined;
+  let alternate: typeof previous;
+  let lastTimestamp: string | undefined;
+  let lastMs = 0;
+  for (const row of rows) {
+    if (typeof row.timestamp !== 'string' || row.timestamp !== lastTimestamp) {
+      lastTimestamp = typeof row.timestamp === 'string' ? row.timestamp : undefined;
+      lastMs = dateMs(row.timestamp);
+    }
+    row.timestampMs = lastMs;
+    if (row.costUSD) continue;
+    // 现代毫秒时间戳可以直接复用，早期时间、秒值和非法输入仍按原规则转换。
+    const time = row.timestampMs > 1e12 ? row.timestampMs : row.timestamp;
+    const date = localDateFromTimestamp(time, null);
+    if (!previous || row.model !== previous.model || row.source !== previous.source || date !== previous.date) {
+      // 两个模型交错时复用上次切换前的报价，仍逐行计算费用。
+      const match = alternate && row.model === alternate.model && row.source === alternate.source && date === alternate.date;
+      const next = match ? alternate : {
+        model: row.model, source: row.source, date,
+        price: resolveOfficialPricing(row.model, providerFromSource(row.source), pricingData, date)
+      };
+      alternate = previous;
+      previous = next;
+    }
+    row.costUSD = calculateResolvedCost(previous.price, {
+      input: row.inputTokens,
+      output: row.outputTokens,
+      cacheRead: row.cacheReadTokens,
+      cacheWrite: row.cacheCreationTokens,
+      reasoning: row.reasoningTokens
+    });
+  }
+  return rows;
+}
+
+export function normalizeLiveEvents(events: Iterable<InputRecord>, pricingData: PricingData | null) {
+  return priceLiveEvents(prepareLiveEvents(events), pricingData);
+}
+
+
+// 两种输入共用同一字段顺序，热路径直接读取 SQLite 列，避免创建一份中间对象。
+function liveEvent(eventId, device, source, sessionId, timestamp, model, inputTokens, outputTokens,
+  cacheReadTokens, cacheCreationTokens, reasoningTokens, toolCategory, fileExtension, costUSD) {
+  return {
+    eventId: eventId || null,
+    device: device || '',
+    source: source || 'unknown',
+    sessionId: sessionId || 'unknown-session',
+    timestamp,
+    timestampMs: 0,
+    model,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheCreationTokens,
+    reasoningTokens,
+    totalTokens: inputTokens + outputTokens + cacheReadTokens + cacheCreationTokens + reasoningTokens,
+    costUSD,
+    toolCategory: toolCategory || null,
+    fileExtension: fileExtension || null
+  };
+}
+
+export type LiveRows = ReturnType<typeof liveEvent>[];
+
+export function appendLiveEvent(rows: LiveRows, id, device, source, session, time, model,
+  input, output, read, write, reasoning, tool, extension) {
+  const row = liveEvent(id, device, source, session, time || null, model || 'unknown',
+    number(input), number(output), number(read), number(write), number(reasoning), tool, extension, 0);
+  if (row.model === '<synthetic>' && !row.totalTokens) return;
+  // SQLite 每行返回独立字符串。相邻记录的相同字段只保留前一份，减少跨页存活量。
+  const prev = rows[rows.length - 1];
+  if (prev) {
+    if (row.device === prev.device) row.device = prev.device;
+    if (row.source === prev.source) row.source = prev.source;
+    if (row.sessionId === prev.sessionId) row.sessionId = prev.sessionId;
+    if (row.model === prev.model) row.model = prev.model;
+    if (row.timestamp === prev.timestamp) row.timestamp = prev.timestamp;
+  }
+  rows.push(row);
+}
+
+export function prepareLiveColumns(columns: Iterable<unknown>, rows: ReturnType<typeof liveEvent>[] = []) {
+  for (const values of columns) {
+    if (!Array.isArray(values)) throw new Error('实时事件列格式异常');
+    const [id, device, source, session, time, model, input, output, read, write, reasoning, tool, extension] = values;
+    appendLiveEvent(rows, id, device, source, session, time, model, input, output, read, write, reasoning, tool, extension);
+  }
+  return rows;
+}
+
+// 大窗口只保留前 25 条明细，其余指标按行存储，保留原行序和浮点计价顺序。
+// 仅接收规范 UTC 毫秒时间。命中时所有行都已发生，缩短窗口只能从尾部移除。
+export function compactLiveWindow(rows: LiveRows, prefix?: {
+  length: number;
+  oldest: number;
+  visit: (since: number, add: (row: LiveRows[number]) => void) => number;
+}) {
+  const size = (prefix?.length ?? 0) + rows.length;
+  const tail = size - 25;
+  // 短窗沿用双精度。长窗按首行时间存毫秒差，五项用量必须能无损写入无符号整数。
+  const narrow = size > 32_768;
+  if (size <= 10_000 || tail * (narrow ? 36 : 64) > 2 * 1024 * 1024) return null;
+  const recent: LiveRows = prefix ? [] : rows.slice(0, 25);
+  // 前缀明细已在首次构建时验证。新窗口先限制字段长度，再分配数值数组。
+  let detailSize = 0;
+  for (const row of recent) {
+    for (const value of Object.values(row)) {
+      if (value != null && typeof value !== 'string' && typeof value !== 'number') return null;
+      if (typeof value === 'string') detailSize += value.length;
+    }
+    if (detailSize > 32_768) return null;
+  }
+  // 字符串字典与数值列均有硬上限，不持有原始整行或文件。
+  const dictionary: string[] = [];
+  const ids = new Map<string, number>();
+  const labels = narrow ? new Uint8Array(tail * 4) : new Uint16Array(tail * 4);
+  const values = narrow ? new Uint32Array(tail * 6) : new Float64Array(tail * 6);
+  const costs = new Float64Array(tail);
+  let characters = 0;
+  const intern = (text: string) => {
+    const known = ids.get(text);
+    if (known !== undefined) return known;
+    characters += text.length;
+    const id = dictionary.length;
+    dictionary.push(text);
+    ids.set(text, id);
+    return id;
+  };
+  let index = 0;
+  let origin = narrow && !prefix ? recent[0].timestampMs : 0;
+  const append = (r: LiveRows[number]) => {
+    const k = index * 4;
+    labels[k] = intern(r.device);
+    labels[k + 1] = intern(r.source);
+    labels[k + 2] = intern(r.sessionId);
+    labels[k + 3] = intern(r.model);
+    if (characters > 65_536 || dictionary.length > (narrow ? 256 : 1024)) return false;
+    const p = index * 6;
+    values[p] = narrow ? origin - r.timestampMs : r.timestampMs;
+    values[p + 1] = r.inputTokens;
+    values[p + 2] = r.outputTokens;
+    values[p + 3] = r.cacheReadTokens;
+    values[p + 4] = r.cacheCreationTokens;
+    values[p + 5] = r.reasoningTokens;
+    costs[index++] = r.costUSD;
+    return !narrow || (origin - values[p] === r.timestampMs
+      && values[p + 1] === r.inputTokens && values[p + 2] === r.outputTokens
+      && values[p + 3] === r.cacheReadTokens && values[p + 4] === r.cacheCreationTokens
+      && values[p + 5] === r.reasoningTokens);
+  };
+  // 扩窗只复制已校验前缀的数值，绝不保留 visit 的临时尾行。
+  if (prefix) {
+    let valid = true;
+    prefix.visit(prefix.oldest, row => {
+      if (recent.length < 25) {
+        recent.push(row);
+        if (narrow && recent.length === 1) origin = row.timestampMs;
+      } else if (valid) valid = append(row);
+    });
+    if (!valid || recent.length !== 25 || index !== prefix.length - 25) return null;
+  }
+  let last = prefix?.oldest ?? Infinity;
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if ((!i || r.timestamp !== rows[i - 1].timestamp || r.timestampMs !== last)
+      && (!Number.isFinite(r.timestampMs) || r.timestamp?.length !== 24
+        || new Date(r.timestampMs).toISOString() !== r.timestamp || r.timestampMs > last)) return null;
+    last = r.timestampMs;
+    if (!prefix && i < recent.length) continue;
+    if (typeof r.device !== 'string' || typeof r.source !== 'string'
+      || typeof r.sessionId !== 'string' || typeof r.model !== 'string' || !append(r)) return null;
+  }
+  const time = (p: number) => narrow ? origin - values[p] : values[p];
+  return {
+    length: size,
+    oldest: last,
+    latest: recent[0].timestampMs,
+    // 其他表提交也会改变 data_version。只在当前快照逐行验证后复用旧价格和数值列。
+    // 更早的尾部只有落在新查询下界之外才允许省略。前 25 行必须连同明细完全相同。
+    matches(current: LiveRows, since: number, hydrate = true) {
+      if (current.length < recent.length || current.length > tail + recent.length) return false;
+      const end = (current.length - recent.length) * 6;
+      if (end < values.length && time(end) >= since) return false;
+      for (let i = 0; i < recent.length; i++) {
+        const a = recent[i], b = current[i];
+        if (a.eventId !== b.eventId || a.device !== b.device || a.source !== b.source ||
+          a.sessionId !== b.sessionId || a.timestamp !== b.timestamp || a.model !== b.model ||
+          a.inputTokens !== b.inputTokens || a.outputTokens !== b.outputTokens ||
+          a.cacheReadTokens !== b.cacheReadTokens || a.cacheCreationTokens !== b.cacheCreationTokens ||
+          a.reasoningTokens !== b.reasoningTokens || a.toolCategory !== b.toolCategory ||
+          a.fileExtension !== b.fileExtension) return false;
+      }
+      let lastMs = NaN, lastTime = '';
+      for (let i = recent.length, p = 0, k = 0; i < current.length; i++, p += 6, k += 4) {
+        const r = current[i];
+        const ms = time(p);
+        if (ms !== lastMs) {
+          lastMs = ms;
+          lastTime = new Date(lastMs).toISOString();
+        }
+        if (r.timestamp !== lastTime || r.device !== dictionary[labels[k]] ||
+          r.source !== dictionary[labels[k + 1]] || r.sessionId !== dictionary[labels[k + 2]] ||
+          r.model !== dictionary[labels[k + 3]] || r.inputTokens !== values[p + 1] ||
+          r.outputTokens !== values[p + 2] || r.cacheReadTokens !== values[p + 3] ||
+          r.cacheCreationTokens !== values[p + 4] || r.reasoningTokens !== values[p + 5]) return false;
+      }
+      if (!hydrate) return true;
+      for (let i = 0; i < recent.length; i++) current[i] = recent[i];
+      for (let i = recent.length, p = 0; i < current.length; i++, p += 6) {
+        current[i].timestampMs = time(p);
+        current[i].costUSD = costs[i - recent.length];
+      }
+      return true;
+    },
+    visit(since: number, add: (row: LiveRows[number]) => void) {
+      let count = 0;
+      for (const row of recent) {
+        if (row.timestampMs < since) return count;
+        add(row);
+        count++;
+      }
+      const row = liveEvent(null, '', '', '', null, '', 0, 0, 0, 0, 0, null, null, 0);
+      for (let p = 0, k = 0; p < values.length; p += 6, k += 4) {
+        row.timestampMs = time(p);
+        if (row.timestampMs < since) break;
+        row.device = dictionary[labels[k]];
+        row.source = dictionary[labels[k + 1]];
+        row.sessionId = dictionary[labels[k + 2]];
+        row.model = dictionary[labels[k + 3]];
+        row.inputTokens = values[p + 1];
+        row.outputTokens = values[p + 2];
+        row.cacheReadTokens = values[p + 3];
+        row.cacheCreationTokens = values[p + 4];
+        row.reasoningTokens = values[p + 5];
+        row.totalTokens = row.inputTokens + row.outputTokens + row.cacheReadTokens + row.cacheCreationTokens + row.reasoningTokens;
+        row.costUSD = costs[p / 6];
+        add(row);
+        count++;
+      }
+      return count;
+    },
+    read(since: number) {
+      const events: LiveRows = [];
+      this.visit(since, row => events.push({ ...row }));
+      return events;
+    }
+  };
 }

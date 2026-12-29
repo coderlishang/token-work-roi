@@ -1,3 +1,5 @@
+import { readSync } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { loadCollectorConfig } from '../collector-config.ts';
 
 const REASONING_TIERS = new Set(['minimal', 'low', 'medium', 'high', 'xhigh', 'auto', 'none']);
@@ -7,6 +9,11 @@ const CHINA_DATE_FORMATTER = new Intl.DateTimeFormat('en-CA', {
   month: '2-digit',
   day: '2-digit'
 });
+
+// 1992 年起上海无夏令时。相邻事件只保留一个北京时间日，早期日期仍逐条走 ICU。
+const standardTimeStart = Date.UTC(1992, 0, 1);
+let recentDay = NaN;
+let recentDate = '';
 
 export function localDateFromTimestamp(value, fallback = 'unknown') {
   if (value == null || value === '') return fallback;
@@ -19,9 +26,18 @@ export function localDateFromTimestamp(value, fallback = 'unknown') {
   }
 
   if (!Number.isFinite(ms)) return fallback;
+  if (Math.abs(ms) > 8.64e15) return fallback;
+  const day = ms >= standardTimeStart ? Math.floor((ms + 8 * 3_600_000) / 86_400_000) : NaN;
+  if (day === recentDay) return recentDate;
   const date = new Date(ms);
-  if (Number.isNaN(date.getTime())) return fallback;
 
+  // 完整 ICU 可直接返回 ISO 日期。其它地区格式仍按字段拼接。
+  const formatted = CHINA_DATE_FORMATTER.format(date);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(formatted)) {
+    recentDay = day;
+    recentDate = formatted;
+    return formatted;
+  }
   const parts = CHINA_DATE_FORMATTER.formatToParts(date);
   const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
   return `${values.year}-${values.month}-${values.day}`;
@@ -188,4 +204,61 @@ export function inferProviderFromModel(model) {
   if (lower.includes('glm')) return 'Zhipu GLM';
   if (lower.includes('doubao')) return 'DoubaoSeed';
   return null;
+}
+
+export async function* streamJsonLines(filePath: string, {
+  accept, directRead = false, highWaterMark = 1024 * 1024, tailBytes = 0
+}: { accept?: (line: Buffer) => boolean; directRead?: boolean; highWaterMark?: number; tailBytes?: number } = {}) {
+  // 尾读保持原来的字节范围和 LF 分行规则，首个残行可能跨过多个块。
+  if (!Number.isSafeInteger(highWaterMark) || highWaterMark < 0) throw new RangeError('Invalid highWaterMark');
+  const file = await open(filePath, 'r');
+  const fragments: Buffer[] = [];
+  try {
+    const size = tailBytes > 0 ? (await file.stat()).size : 0;
+    let skipPartial = size > tailBytes;
+    let position = skipPartial ? size - tailBytes : 0;
+    const limit = skipPartial ? size : Infinity;
+    // 完整行在下一次读之前已解码。只有跨块的末段需要独立保存。
+    const buffer = Buffer.allocUnsafe(highWaterMark);
+    let blocks = 0;
+    while (position < limit) {
+      const length = Math.min(highWaterMark, limit - position);
+      // 独立采集进程按位置直接读小块，每 16 块走一次异步读取，让出事件循环。
+      const bytesRead = directRead && ++blocks % 16 !== 0
+        ? readSync(file.fd, buffer, 0, length, position)
+        : (await file.read(buffer, 0, length, position)).bytesRead;
+      if (!bytesRead) break;
+      position += bytesRead;
+      const chunk = buffer.subarray(0, bytesRead);
+      let start = 0;
+      if (skipPartial) {
+        start = chunk.indexOf(10) + 1;
+        if (!start) continue;
+        skipPartial = false;
+      }
+      // 拼齐整行再筛选和解码，避免截断跨块的 UTF-8 字符。全量读取还支持单独的 CR。
+      let cr = tailBytes > 0 ? -1 : chunk.indexOf(13);
+      let lf = chunk.indexOf(10, start);
+      while (cr !== -1 || lf !== -1) {
+        const end = lf === -1 || (cr !== -1 && cr < lf) ? cr : lf;
+        let line = chunk.subarray(start, end);
+        start = end + 1;
+        if (end === cr) cr = chunk.indexOf(13, start);
+        else lf = chunk.indexOf(10, start);
+        if (fragments.length) {
+          fragments.push(line);
+          line = Buffer.concat(fragments);
+          fragments.length = 0;
+        }
+        if (!accept || accept(line)) yield line.toString('utf8');
+      }
+      if (start < chunk.length) fragments.push(Buffer.from(chunk.subarray(start)));
+    }
+  } finally {
+    await file.close();
+  }
+  if (fragments.length) {
+    const last = Buffer.concat(fragments);
+    if (!accept || accept(last)) yield last.toString('utf8');
+  }
 }

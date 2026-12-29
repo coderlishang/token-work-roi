@@ -170,3 +170,38 @@ function runtime(id, counts = {}, overrides = {}) {
     ...overrides
   };
 }
+
+test('local trust accepts per-source sums without trusting totals on raw event samples', () => {
+  const event = {
+    inputTokens: 1, outputTokens: 2, cacheReadTokens: 4, cacheCreationTokens: 8, reasoningTokens: 16,
+    totalTokens: 999
+  };
+  const raw = buildLocalTrust({ tokenEvents: [event] });
+  assert.equal(raw.reconciliation.eventTotalTokens, 31);
+  const summary = buildLocalTrust({
+    tokenEvents: [event],
+    tokenEventTotals: [{ totalTokens: 0 }, { totalTokens: 100 }, { inputTokens: 40, outputTokens: 2 }]
+  });
+  assert.equal(summary.reconciliation.eventTotalTokens, 142);
+  assert.equal(summary.samples[0].totalTokens, 31);
+});
+
+test('trust counts source aliases once and backfills only missing event fields from the last matching session', () => {
+  const sessions = [
+    { source: 'import:Codex CLI', sessionId: 's', totalTokens: 3, model: 'old' },
+    { source: 'import:Codex CLI', sessionId: 's', totalTokens: 5, pricingModel: 'new', lastActivity: '2026-06-01' },
+    { source: 'other', sessionId: 's', totalTokens: 7 }
+  ];
+  const event = { source: 'import:Codex CLI', sessionId: 's', model: 'own', timestamp: '2026-01-01' };
+  const trust = buildLocalTrust({
+    sessions, tokenEvents: [event, { ...event, model: '', timestamp: '' }],
+    coverageBridge: { rows: [{ id: 'codex', label: 'Codex CLI', successfulCoverage: true }] }
+  });
+  assert.equal(trust.evidence.trustedSessionCount, 2);
+  assert.equal(trust.evidence.trustedTokenTotal, 8);
+  assert.equal(trust.evidence.untrustedTokenTotal, 7);
+  assert.deepEqual(trust.samples.map(row => [row.model, row.timestamp]), [
+    ['own', '2026-01-01'], ['new', '2026-06-01']
+  ]);
+  assert.deepEqual(buildLocalTrustSamples({ sessions, tokenEvents: [event] }), [trust.samples[0]]);
+});

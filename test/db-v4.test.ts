@@ -563,3 +563,113 @@ test('导入时非法别名规则跳过并计数,不阻断整批导入', () => {
     assert.equal(listProjectAliasRules(db).length, 1);
   } finally { db.close(); }
 });
+
+test('cost audit keeps the Beijing price boundary for mixed timestamp formats and unordered events', () => {
+  const db = tempDb();
+  try {
+    const identity = { device: 'dev1', source: 'Claude Code', sessionId: 'boundary', model: 'glm-5.3-flash' };
+    const timestamps = ['2026-09-17T16:00:00Z', '2026-09-17T15:59:59.999Z',
+      '2026-09-17T23:59:59+08:00', '2026-09-18T00:00:00.000+08:00'];
+    timestamps.forEach((timestamp, i) => upsertTokenEvent(db, {
+      ...identity, timestamp, eventId: 'boundary-' + i, inputTokens: 500000
+    }));
+    upsertSession(db, { ...identity, inputTokens: 2000000, costUSD: 42 });
+    repairStoredCosts(db);
+    const expected = ['2026-09-17', '2026-09-18'].reduce((n, date) => n +
+      calculateCost(identity.model, { input: 1000000 }, null, null, date), 0);
+    assert.equal(db.prepare('SELECT cost_usd FROM session_usage').get().cost_usd, expected);
+    assert.equal(storedCostsNeedRepair(db), false);
+  } finally {
+    db.close();
+  }
+});
+
+test('cost repair isolates identical session IDs and preserves unpriced and cached-input fallbacks', () => {
+  const db = tempDb();
+  try {
+    const model = 'gpt-5.5';
+    const session = { sessionId: 'shared', source: 'Codex CLI', model, inputTokens: 1_000_000, costUSD: 42 };
+    for (const device of ['first', 'second', 'third']) {
+      upsertSession(db, { ...session, device, cachedInputTokens: device === 'third' ? 100000 : 0 });
+      upsertTokenEvent(db, {
+        ...session, device, eventId: device, timestamp: '2026-09-18T05:00:00Z',
+        model: device === 'first' ? model : 'missing-price-fixture'
+      });
+    }
+    db.exec('BEGIN IMMEDIATE');
+    assert.deepEqual(repairStoredCosts(db), { daily: 0, sessions: 2 });
+    assert.equal(storedCostsNeedRepair(db), false);
+    const cost = device => db.prepare('SELECT cost_usd FROM session_usage WHERE device=?').get(device).cost_usd;
+    assert.equal(cost('first'), calculateCost(model, { input: 1_000_000 }, null, null, '2026-09-18'));
+    assert.equal(cost('second'), 42);
+    assert.equal(cost('third'), calculateCost(model, { input: 1_000_000, cacheRead: 100000 }));
+    db.exec('ROLLBACK');
+    assert.equal(cost('first'), 42);
+  } finally {
+    db.close();
+  }
+});
+
+test('cost audit keeps models separate across consecutive equal timestamps', () => {
+  const db = tempDb();
+  try {
+    const id = { source: 'Codex CLI', device: 'test', sessionId: 'same-time' };
+    const timestamp = '2026-09-17T16:00:00.000Z';
+    const models = ['gpt-5.5', 'gpt-5.4-mini', 'gpt-5.4-mini', 'gpt-5.5'];
+    models.forEach((model, i) => upsertTokenEvent(db, {
+      ...id, model, inputTokens: 500000, timestamp, eventId: 'same-' + i
+    }));
+    upsertSession(db, { ...id, model: models[0], inputTokens: 2000000, costUSD: 42 });
+    const expected = models.slice(0, 2).reduce((n, model) =>
+      n + calculateCost(model, { input: 1000000 }, null, null, '2026-09-18'), 0);
+    assert.ok(expected > 0);
+    assert.deepEqual(repairStoredCosts(db), { daily: 0, sessions: 1 });
+    assert.equal(db.prepare('SELECT cost_usd FROM session_usage').get().cost_usd, expected);
+    assert.equal(storedCostsNeedRepair(db), false);
+  } finally { db.close(); }
+});
+
+test('cost audit resets UTC date reuse at 16:00, on disorder and after mixed formats', () => {
+  const db = tempDb();
+  try {
+    const key = { device: 'a', source: 'Claude Code', sessionId: 'utc-check', model: 'glm-5.3-flash' };
+    const before = ['15:59:59.999', '10:20:00.010', '02:59:12.001'];
+    const after = ['16:00:00.000', '18:59:59.999', '23:00:00.005'];
+    const stamp = (s: string) => '2026-09-17T' + s + 'Z';
+    const times = [stamp(after[0]), stamp(after[1]), stamp(before[0]), stamp(before[1]),
+      '2026-09-18T00:03:00+08:00', stamp(before[2]), stamp(after[2]), '2026-09-17T13:00:00Z'];
+    times.forEach((timestamp, i) => upsertTokenEvent(db, {
+      ...key, timestamp, eventId: 'utc-' + i, inputTokens: 250000
+    }));
+    upsertSession(db, { ...key, inputTokens: 2000000, costUSD: 42 });
+    const prices = ['2026-09-17', '2026-09-18'].map(date =>
+      calculateCost(key.model, { input: 1000000 }, null, null, date));
+    assert.notEqual(prices[0], prices[1]);
+    assert.deepEqual(repairStoredCosts(db), { daily: 0, sessions: 1 });
+    assert.equal(db.prepare('SELECT cost_usd FROM session_usage').get().cost_usd, prices[0] + prices[1]);
+    assert.equal(storedCostsNeedRepair(db), false);
+  } finally { db.close(); }
+});
+
+test('cost scans recover after a rejected integer and keep connection state separate', () => {
+  const first = tempDb();
+  const second = tempDb();
+  try {
+    const key = { device: 'd', source: 'Codex CLI', sessionId: 's', model: 'gpt-5.3-codex' };
+    for (const db of [first, second]) {
+      upsertSession(db, { ...key, inputTokens: 1000000, costUSD: 5 });
+      upsertTokenEvent(db, { ...key, eventId: 'a', timestamp: '2026-10-01T01:00:00Z', inputTokens: 1000000 });
+    }
+    first.exec('UPDATE token_events SET input_tokens = 9223372036854775807');
+    assert.throws(() => storedCostsNeedRepair(first));
+    assert.deepEqual(repairStoredCosts(second), { daily: 0, sessions: 1 });
+    first.exec('UPDATE token_events SET input_tokens = 1000000');
+    assert.equal(storedCostsNeedRepair(first), true);
+    assert.equal(storedCostsNeedRepair(second), false);
+    assert.deepEqual(repairStoredCosts(first), { daily: 0, sessions: 1 });
+    assert.equal(storedCostsNeedRepair(first), false);
+  } finally {
+    first.close();
+    second.close();
+  }
+});

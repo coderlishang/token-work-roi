@@ -5,6 +5,9 @@ import {
   collectorLabel,
   detectCollectors,
   enabledCollectorIds,
+  manualCollectNodeArgs,
+  localNodeArgs,
+  scheduledCollectNodeArgs,
   stableCollectors
 } from '../src/collector-registry.ts';
 
@@ -56,4 +59,29 @@ test('collector matrix includes import-only and detected-only entries without co
   assert.equal(amp.supportStatus, 'detected-only');
   assert.equal(roo.tokenReliability, 'unknown-no-usage-import');
   assert.equal(collectableCollectors({ includeExperimental: true }).some(item => item.id === 'ccusage'), false);
+});
+
+test('service, scheduled and manual WorkBuddy launches respect explicit Node settings', () => {
+  const previous = process.env.NODE_OPTIONS;
+  try {
+    process.env.NODE_OPTIONS = '--max-old-space-size=512';
+    const limit = '--max-semi-space-size=4';
+    assert.deepEqual(scheduledCollectNodeArgs(), [limit, '--v8-pool-size=1', '--single-threaded']);
+    assert.deepEqual(localNodeArgs(4), ['--max-semi-space-size=4', '--v8-pool-size=1']);
+    assert.deepEqual(manualCollectNodeArgs('codex, workbuddy'), [limit, '--v8-pool-size=1']);
+    assert.deepEqual(manualCollectNodeArgs('codex,workbuddy-other'), []);
+    assert.deepEqual(localNodeArgs(), ['--max-semi-space-size=16', '--v8-pool-size=1']);
+    process.env.NODE_OPTIONS = '--max_semi_space_size=8';
+    assert.deepEqual(manualCollectNodeArgs('workbuddy'), ['--v8-pool-size=1']);
+    assert.deepEqual(localNodeArgs(), ['--v8-pool-size=1']);
+    process.env.NODE_OPTIONS = '--max-semi-space-size 32 --v8-pool-size=3';
+    assert.deepEqual(localNodeArgs(), []);
+    assert.deepEqual(localNodeArgs(4), []);
+    assert.deepEqual(scheduledCollectNodeArgs(), []);
+    process.env.NODE_OPTIONS = '--v8-pool-size=2';
+    assert.deepEqual(scheduledCollectNodeArgs(), [limit]);
+  } finally {
+    if (previous === undefined) delete process.env.NODE_OPTIONS;
+    else process.env.NODE_OPTIONS = previous;
+  }
 });

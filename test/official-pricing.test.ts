@@ -1330,3 +1330,55 @@ test('keeps the Step 5 Preview cache-hit price on its official adjustment schedu
   assert.ok(Math.abs(before.ratesPerMTok.cachedInput - 0.35 / rate) < 1e-15);
   assert.ok(Math.abs(after.ratesPerMTok.cachedInput - 0.7 / rate) < 1e-15);
 });
+
+test('totals agree exactly with itemized costs across dates and cache lifetimes', () => {
+  const previous = process.env.ANTHROPIC_CACHE_WRITE_TTL;
+  try {
+    for (const ttl of ['5m', '1h']) {
+      process.env.ANTHROPIC_CACHE_WRITE_TTL = ttl;
+      for (const model of ['claude-sonnet-4-5', 'gpt-5.4-mini', 'unknown-fixture']) {
+        for (const usageDate of ['2026-09-17', '2026-09-18']) {
+          const tokens = { input: 3009, output: 109, cache_read: 731, cache_write: 931, reasoning: 22 };
+          const detailed = calculateOfficialCost(model, tokens, { usageDate });
+          assert.equal(calculateCost(model, tokens, null, null, usageDate), detailed.totalUSD);
+        }
+      }
+    }
+  } finally {
+    if (previous === undefined) delete process.env.ANTHROPIC_CACHE_WRITE_TTL;
+    else process.env.ANTHROPIC_CACHE_WRITE_TTL = previous;
+  }
+});
+
+test('cached model resolution still applies the requested historical tier on every call', () => {
+  const old = '2026-09-17', next = '2026-09-18';
+  const price = (day: string) => calculateCost('glm-5.3-flash', { input: 1000000 }, null, null, day);
+  const before = price(old);
+  const after = price(next);
+  assert.notEqual(before, after);
+  assert.equal(price(old), before);
+  assert.equal(price(next), after);
+  assert.equal(price('invalid'), price(''));
+});
+
+test('total-only pricing preserves the four itemized costs including cached and reasoning tokens', () => {
+  for (const tokens of [
+    { input: 17, output: 21, cacheRead: 32, cacheWrite: 43, reasoning: 54 },
+    { input: '120', output: -5, cache_read: 71, cache_write: 9, reasoning: 7 },
+    { input: Infinity, output: NaN, cacheRead: -10, reasoning: 0 }
+  ]) {
+    const model = 'claude-sonnet-4-5';
+    const result = calculateOfficialCost(model, tokens);
+    assert.ok(result.priced);
+    const { input, output, cacheRead, cacheWrite, reasoning } = result.tokens;
+    const rates = result.ratesPerMTok;
+    assert.deepEqual(result.parts, {
+      inputUSD: input * rates.input / 1_000_000,
+      cachedInputUSD: cacheRead * rates.cachedInput / 1_000_000,
+      cacheWriteUSD: cacheWrite * rates.cacheWrite / 1_000_000,
+      outputUSD: (output + reasoning) * rates.output / 1_000_000
+    });
+    assert.equal(calculateCost(model, tokens), result.totalUSD);
+    assert.equal(Object.values(result.parts).reduce((sum, amount) => sum + amount, 0), result.totalUSD);
+  }
+});

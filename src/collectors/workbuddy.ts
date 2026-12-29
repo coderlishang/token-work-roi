@@ -10,15 +10,14 @@
  * content, diff, or transcript is ever stored.
  */
 
-import { createHash } from 'node:crypto';
-import { createReadStream, existsSync } from 'node:fs';
+import { hash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import type { Dirent } from 'node:fs';
 import { basename, join } from 'node:path';
-import { createInterface } from 'node:readline';
 import { configuredPath, expandPath } from '../collector-config.ts';
 import { calculateCost } from '../pricing.ts';
-import { localDateFromTimestamp, normalizeModelForGrouping } from './utils.ts';
+import { streamJsonLines, localDateFromTimestamp, normalizeModelForGrouping } from './utils.ts';
 
 export const CLIENT_KEY = 'workbuddy';
 export const SOURCE_LABEL = 'WorkBuddy';
@@ -26,6 +25,8 @@ const MAX_TRACE_FILE_BYTES = 32 * 1024 * 1024;
 const INCREMENTAL_MTIME_SLOP_MS = 2_000;
 
 interface WorkBuddyCollectOptions {
+  directRead?: boolean;
+  withStoredResponses?: (work: () => void) => void;
   changedAfterMs?: number;
   getStoredResponse?: (eventId: string) => {
     model: string;
@@ -76,11 +77,11 @@ function addInto(agg, t) {
 
 function hashPath(value) {
   if (!value) return null;
-  return createHash('sha256').update(String(value)).digest('hex').slice(0, 32);
+  return hash('sha256', String(value), 'hex').slice(0, 32);
 }
 
 function stableEventId(payload) {
-  return createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 32);
+  return hash('sha256', JSON.stringify(payload), 'hex').slice(0, 32);
 }
 
 function sanitizeSmallText(value, maxLength) {
@@ -279,18 +280,12 @@ function parseTraceFile(traceJson, sessionMap, dbSessionMap, audit, inheritedTra
     if (span.parentId && internalAgentSpanIds.has(span.parentId)) continue;
 
     const spanTimestamp = span.startedAt || traceTimestamp;
-    if (!span.toolOutput || typeof span.toolOutput !== 'string') continue;
-
-    let responses;
-    try {
-      responses = JSON.parse(span.toolOutput);
-    } catch {
+    if (span.invalidOutput) {
       audit.parseErrors += 1;
       continue;
     }
 
-    // toolOutput can be a single object or an array
-    const responseList = Array.isArray(responses) ? responses : [responses];
+    const responseList = span.responses;
 
     for (let respIndex = 0; respIndex < responseList.length; respIndex++) {
       const resp = responseList[respIndex];
@@ -318,10 +313,11 @@ function parseTraceFile(traceJson, sessionMap, dbSessionMap, audit, inheritedTra
         continue;
       }
 
-      const stored = resp.id ? getStoredResponse?.(responseEventId(resp.id)) : null;
+      const responseId = resp.id ? responseEventId(resp.id) : null;
+      const stored = responseId ? getStoredResponse?.(responseId) : null;
       if (stored && tokenTotal(stored.tokens) > tokenTotal(tokens)) tokens = stored.tokens;
       const resolvedModel = actualModel(resp.model)
-        || (resp.id ? knownResponses.get(responseEventId(resp.id))?.model : null)
+        || (responseId ? knownResponses.get(responseId)?.model : null)
         || actualModel(stored?.model)
         || resolvedTraceModel || inheritedTraceModel || sessionModel;
       if (!resolvedModel) {
@@ -339,7 +335,7 @@ function parseTraceFile(traceJson, sessionMap, dbSessionMap, audit, inheritedTra
       })}`;
 
       events.push({
-        eventId: resp.id ? responseEventId(resp.id) : eventId,
+        eventId: responseId || eventId,
         legacyEventIds: resp.id ? [eventId] : [],
         sessionId,
         timestamp,
@@ -450,12 +446,25 @@ async function listProjectFiles(dir = getProjectsDir()) {
   return files;
 }
 
-async function readProjectEvents(file, audit) {
+async function readProjectEvents(file, audit, directRead) {
   const events = new Map();
-  const input = createReadStream(file.filePath, { encoding: 'utf8' });
-  const lines = createInterface({ input, crlfDelay: Infinity });
+  // 相邻快照通常属于同一会话和工作目录；只保留最近一次的派生字段。
+  let lastSession, sessionId, lastCwd, workspace, repoPathHash, lastId, eventId;
+  // 仅对大行做语法预检。UTF-8 多字节序列不会变成 JSON 结构字符，
+  // 用量候选、空值和异常行仍走原来的 UTF-8 解码与审计。
+  const accept = (line: Buffer) => {
+    if (line.length < 2048) return true;
+    // 超过 8 KiB 直接做语法预检，避免先扫描整行再解析。
+    if (line.length <= 8192 && line.includes('rawUsage')) return true;
+    try {
+      const row = JSON.parse(line.toString('latin1'));
+      return row === null || Boolean(row.providerData?.rawUsage || row.providerData?.usage);
+    } catch {
+      return true;
+    }
+  };
   try {
-    for await (const line of lines) {
+    for await (const line of streamJsonLines(file.filePath, { highWaterMark: 64 * 1024, directRead, accept })) {
       if (!line.trim()) continue;
       let row;
       try { row = JSON.parse(line); } catch {
@@ -470,7 +479,8 @@ async function readProjectEvents(file, audit) {
       const model = actualModel(provider.model) || actualModel(row.message?.model);
       const id = provider.messageId || row.id;
       const timestampMs = typeof row.timestamp === 'number' ? row.timestamp : Date.parse(row.timestamp);
-      if (!id || !row.sessionId || !Number.isFinite(new Date(timestampMs).getTime())) {
+      const time = new Date(timestampMs);
+      if (!id || !row.sessionId || !Number.isFinite(time.getTime())) {
         audit.parseErrors += 1;
         continue;
       }
@@ -489,27 +499,35 @@ async function readProjectEvents(file, audit) {
         audit.skippedNoTokenRecords += 1;
         continue;
       }
-      const timestamp = new Date(timestampMs).toISOString();
-      const eventId = responseEventId(id);
-      const event = {
-        eventId, legacyEventIds: [],
-        sessionId: `workbuddy:project:${stableEventId(String(row.sessionId))}`,
-        timestamp, date: localDateFromTimestamp(timestamp),
-        model: normalizeModelForGrouping(model),
-        tokens,
-        workspace: sanitizeSmallText(basename(String(row.cwd || '').replace(/\\/g, '/')), 120),
-        repoPathHash: hashPath(row.cwd)
-      };
+      // 同一响应可能连续写入多条快照，仍逐条校验并保留用量较大的记录。
+      if (lastId !== id) {
+        lastId = id;
+        eventId = responseEventId(id);
+      }
       const previous = events.get(eventId);
-      if (!previous || tokenTotal(event.tokens) >= tokenTotal(previous.tokens)) events.set(eventId, event);
+      if (previous && tokenTotal(previous.tokens) > tokenTotal(tokens)) continue;
+      if (lastSession !== row.sessionId) {
+        lastSession = row.sessionId;
+        sessionId = `workbuddy:project:${stableEventId(String(lastSession))}`;
+      }
+      if (lastCwd !== row.cwd || workspace === undefined) {
+        lastCwd = row.cwd;
+        workspace = sanitizeSmallText(basename(String(lastCwd || '').replace(/\\/g, '/')), 120);
+        repoPathHash = hashPath(lastCwd);
+      }
+      const timestamp = time.toISOString();
+      events.set(eventId, {
+        eventId, legacyEventIds: [],
+        sessionId,
+        timestamp, date: localDateFromTimestamp(time.getTime() > 1e12 ? time.getTime() : timestamp),
+        model: normalizeModelForGrouping(model),
+        tokens, workspace, repoPathHash
+      });
     }
   } catch {
     audit.parseErrors += 1;
-  } finally {
-    lines.close();
-    input.destroy();
   }
-  return [...events.values()];
+  return events.values();
 }
 
 function tokenTotal(tokens) {
@@ -532,7 +550,33 @@ async function readTraceFile(file, audit) {
     return null;
   }
   try {
-    return { ...file, traceJson: JSON.parse(text) };
+    const traceJson = JSON.parse(text);
+    // 只保留计量与内部代理识别所需的 span 字段。位置不能变，旧事件 ID 可能依赖下标。
+    if (Array.isArray(traceJson?.spans)) {
+      traceJson.spans = traceJson.spans.map(span => {
+        if (span?.type === 'generation') {
+          const { type, spanId, parentId, startedAt, toolOutput } = span;
+          if (!toolOutput || typeof toolOutput !== 'string') return null;
+          // 不跨文件保留完整输出。原下标用于旧 ID，内部代理的坏行仍由后续过滤决定是否计错。
+          try {
+            const data = JSON.parse(toolOutput);
+            const responses = (Array.isArray(data) ? data : [data]).map(response =>
+              response && typeof response === 'object'
+                ? { id: response.id, model: response.model, usage: response.usage }
+                : null);
+            return { type, spanId, parentId, startedAt, responses };
+          } catch {
+            return { type, spanId, parentId, startedAt, invalidOutput: true };
+          }
+        }
+        if (span?.type === 'agent') {
+          const { type, spanId, agentName, name } = span;
+          return { type, spanId, agentName, name };
+        }
+        return null;
+      });
+    }
+    return { ...file, traceJson };
   } catch {
     audit.parseErrors += 1;
     return null;
@@ -547,16 +591,10 @@ function needsInheritedModel(traceJson, sessionMap, dbSessionMap) {
   if (sessionModelForTrace(trace, sessionInfo, dbSessionMap)) return false;
 
   return (Array.isArray(traceJson?.spans) ? traceJson.spans : []).some(span => {
-    if (!span || span.type !== 'generation' || typeof span.toolOutput !== 'string') return false;
-    try {
-      const responses = JSON.parse(span.toolOutput);
-      return (Array.isArray(responses) ? responses : [responses]).some(response => {
-        const usage = response?.usage;
-        return usage && typeof usage === 'object' && !actualModel(response.model);
-      });
-    } catch {
-      return false;
-    }
+    return span?.responses?.some(response => {
+      const usage = response?.usage;
+      return usage && typeof usage === 'object' && !actualModel(response.model);
+    });
   });
 }
 
@@ -584,7 +622,7 @@ export async function audit() {
 // Main collector
 // ---------------------------------------------------------------------------
 
-export async function collect(pricingData = null, { changedAfterMs, getStoredResponse }: WorkBuddyCollectOptions = {}) {
+export async function collect(pricingData = null, { changedAfterMs, getStoredResponse, withStoredResponses, directRead = false }: WorkBuddyCollectOptions = {}) {
   const tracesDir = getTracesDir();
   const files = await listTraceFiles(tracesDir);
   const projectFiles = await listProjectFiles();
@@ -621,12 +659,18 @@ export async function collect(pricingData = null, { changedAfterMs, getStoredRes
   const inheritedModels = inheritedTraceModels(traceFiles);
   const eventsById = new Map();
   for (const file of selectedProjects) {
-    for (const event of await readProjectEvents(file, auditSummary)) {
-      const stored = getStoredResponse?.(event.eventId);
-      if (stored && tokenTotal(stored.tokens) > tokenTotal(event.tokens)) event.tokens = stored.tokens;
-      const previous = eventsById.get(event.eventId);
-      if (!previous || tokenTotal(event.tokens) >= tokenTotal(previous.tokens)) eventsById.set(event.eventId, event);
-    }
+    const events = await readProjectEvents(file, auditSummary, directRead);
+    // 同一文件的存量查询共用读快照。文件读取、解析和下一次等待都在事务外。
+    const merge = () => {
+      for (const event of events) {
+        const stored = getStoredResponse?.(event.eventId);
+        if (stored && tokenTotal(stored.tokens) > tokenTotal(event.tokens)) event.tokens = stored.tokens;
+        const previous = eventsById.get(event.eventId);
+        if (!previous || tokenTotal(event.tokens) >= tokenTotal(previous.tokens)) eventsById.set(event.eventId, event);
+      }
+    };
+    if (withStoredResponses) withStoredResponses(merge);
+    else merge();
   }
   for (const file of traceFiles) {
     for (const event of parseTraceFile(file.traceJson, sessionMap, dbSessionMap, auditSummary, inheritedModels.get(file.filePath), eventsById, getStoredResponse)) {
@@ -638,10 +682,9 @@ export async function collect(pricingData = null, { changedAfterMs, getStoredRes
       eventsById.set(event.eventId, event);
     }
   }
-  const allEvents = [...eventsById.values()];
-  auditSummary.usableTokenRecords = allEvents.length;
+  auditSummary.usableTokenRecords = eventsById.size;
 
-  const output = buildOutput(allEvents, pricingData, auditSummary);
+  const output = buildOutput(eventsById, pricingData, auditSummary);
   return {
     ...output,
     reconciliation: {
@@ -668,7 +711,8 @@ function buildOutput(events, pricingData, auditSummary) {
   const dailyMap = new Map();
   const sessionMap = new Map();
 
-  for (const event of events) {
+  const tokenEvents = [];
+  for (const event of events.values()) {
     // Daily aggregation by date + model
     const dailyKey = `${event.date}::${event.model}`;
     if (!dailyMap.has(dailyKey)) {
@@ -676,7 +720,8 @@ function buildOutput(events, pricingData, auditSummary) {
     }
     const daily = dailyMap.get(dailyKey);
     addInto(daily, event.tokens);
-    daily.cost += calculateCost(event.model, event.tokens, pricingData, null, event.date);
+    const cost = calculateCost(event.model, event.tokens, pricingData, null, event.date);
+    daily.cost += cost;
 
     const sessionKey = event.sessionId;
     if (!sessionMap.has(sessionKey)) {
@@ -692,11 +737,26 @@ function buildOutput(events, pricingData, auditSummary) {
     }
     const sess = sessionMap.get(sessionKey);
     addInto(sess, event.tokens);
-    sess.cost += calculateCost(event.model, event.tokens, pricingData, null, event.date);
+    sess.cost += cost;
     if (event.timestamp > (sess.lastActivity || '')) {
       sess.lastActivity = event.timestamp;
       sess.model = event.model;
     }
+    tokenEvents.push({
+      eventId: event.eventId,
+      legacyEventIds: event.legacyEventIds,
+      source: CLIENT_KEY,
+      sessionId: event.sessionId,
+      timestamp: event.timestamp,
+      model: event.model,
+      inputTokens: event.tokens.input,
+      outputTokens: event.tokens.output,
+      cacheReadTokens: event.tokens.cacheRead,
+      cacheCreationTokens: event.tokens.cacheWrite,
+      reasoningTokens: event.tokens.reasoning,
+      repoPathHash: event.repoPathHash,
+      privacyLevel: event.repoPathHash ? 'hashed' : 'safe'
+    });
   }
 
   // Build graphJson contributions
@@ -738,23 +798,6 @@ function buildOutput(events, pricingData, auditSummary) {
     cacheWrite: sess.cacheWrite,
     reasoning: sess.reasoning,
     cost: sess.cost
-  }));
-
-  // Build tokenEvents
-  const tokenEvents = events.map(event => ({
-    eventId: event.eventId,
-    legacyEventIds: event.legacyEventIds,
-    source: CLIENT_KEY,
-    sessionId: event.sessionId,
-    timestamp: event.timestamp,
-    model: event.model,
-    inputTokens: event.tokens.input,
-    outputTokens: event.tokens.output,
-    cacheReadTokens: event.tokens.cacheRead,
-    cacheCreationTokens: event.tokens.cacheWrite,
-    reasoningTokens: event.tokens.reasoning,
-    repoPathHash: event.repoPathHash,
-    privacyLevel: event.repoPathHash ? 'hashed' : 'safe'
   }));
 
   return {

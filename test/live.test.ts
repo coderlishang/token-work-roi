@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildLiveDataFreshness, buildLiveGuardrails, buildLiveSnapshot } from '../src/live.ts';
-import { openDb, upsertTokenEvent } from '../src/db.ts';
+import { pathToFileURL } from 'node:url';
+import { compactLiveWindow, buildLiveDataFreshness, buildLiveGuardrails, buildLiveSnapshot, normalizeLiveEvents, prepareLiveColumns, priceLiveEvents } from '../src/live.ts';
+import { openDb, upsertBudgetProfile, upsertSession, upsertTokenEvent } from '../src/db.ts';
 import { removeTempDir } from '../test-support/fs.ts';
 import { startTestServer, stopTestServer, waitForTestServer } from '../test-support/server.ts';
 
@@ -775,6 +776,10 @@ test('live API returns guardrails and warnings from temporary SQLite', async () 
     const response = await fetch(`http://127.0.0.1:${port}/api/live`);
     if (!response.ok) assert.fail(await response.text());
     const body = await response.json();
+    assert.equal(body.recentEvents[0].eventId, 'live-api-warning');
+    assert.equal(body.recentEvents[0].timestamp, body.latestEventAt);
+    assert.equal(body.recentEvents[0].toolCategory, null);
+    assert.equal(body.recentEvents[0].fileExtension, null);
     assert.equal(body.guardrails.tokenBudgetPerHour, 0);
     assert.equal(body.dataFreshness, 'fresh');
     assert.equal(typeof body.latestEventAt, 'string');
@@ -828,6 +833,756 @@ test('live API does not cap 24h token event counts at 500', async () => {
     assert.equal(body.bySource[0].requests, 620);
   } finally {
     await stopTestServer(server.child);
+    await removeTempDir(dir);
+  }
+});
+
+test('live windows recheck time bounds, prices and committed events on each read', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'token-work-live-prices-'));
+  const dbPath = join(dir, 'usage.sqlite');
+  const pricingPath = join(dir, 'prices.json');
+  const setPrice = input => writeFileSync(pricingPath, JSON.stringify({ models: [{
+    provider: 'openai', model: 'fixture-live', ratesPerMTok: { input, output: 0 }
+  }] }));
+  setPrice(2);
+  const db = openDb(dbPath);
+  const now = Date.now();
+  for (const minutes of [-10, 5, 90, 1600]) {
+    upsertTokenEvent(db, {
+      eventId: 'live-' + minutes, sessionId: 'session', device: 'devbox', source: 'Codex CLI',
+      model: 'fixture-live', inputTokens: 1_000_000, timestamp: new Date(now - minutes * 60_000).toISOString()
+    });
+  }
+  const server = startTestServer({ dbPath, env: { TOKEN_WORK_PRICING_CACHE: pricingPath } });
+  try {
+    const port = await waitForTestServer(server, { path: '/api/source-health' });
+    const read = async minutes => {
+      const response = await fetch(`http://127.0.0.1:${port}/api/live?windowMinutes=${minutes}`);
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    const daily = await read(1440);
+    assert.equal(daily.totals.costUSD, 4);
+    assert.deepEqual(daily.recentEvents.map(row => row.eventId), ['live-5', 'live-90']);
+    assert.equal((await read(15)).totals.costUSD, 2);
+    assert.equal((await read(1)).totals.requestCount, 0);
+    assert.equal((await read(10080)).totals.costUSD, 6);
+    setPrice(15);
+    assert.equal((await read(1440)).totals.costUSD, 30);
+    db.exec("BEGIN IMMEDIATE; DELETE FROM token_events WHERE event_id='live-5'");
+    assert.equal((await read(15)).totals.requestCount, 1);
+    db.exec('COMMIT');
+    assert.equal((await read(15)).totals.requestCount, 0);
+    assert.equal((await read(1440)).totals.costUSD, 15);
+  } finally {
+    db.close();
+    await stopTestServer(server.child);
+    await removeTempDir(dir);
+  }
+});
+
+test('consecutive live prices follow Shanghai day changes, model changes and stored costs', () => {
+  const rates = input => ({ input, output: 0, cachedInput: 0, cacheWrite5m: 0, cacheWrite1h: 0 });
+  const pricing = { models: [{
+    provider: 'openai', model: 'fixture-rate', ratesPerMTok: rates(5),
+    rateSchedule: [
+      { from: null, ratesPerMTok: rates(2) },
+      { from: '2026-11-01', ratesPerMTok: rates(5) }
+    ]
+  }] };
+  const newer = { source: 'Codex CLI', model: 'fixture-rate', timestamp: '2026-10-31T16:00:00Z', inputTokens: 1_000_000 };
+  const older = { ...newer, timestamp: '2026-10-31T15:59:59Z' };
+  const rows = normalizeLiveEvents([newer, { ...newer, inputTokens: 500_000 }, older,
+    { ...older, costUSD: 8 }, { ...older, model: 'fixture-unpriced' }, older, newer], pricing);
+  assert.deepEqual(rows.map(row => row.costUSD), [5, 2.5, 2, 8, 0, 2, 5]);
+});
+
+test('live event normalization preserves stored cost, fallback fields and nonempty synthetic events', () => {
+  const rows = normalizeLiveEvents([
+    { event_id: 'old', session_id: 's', created_at: '1999-01-01T00:00:00Z', input_tokens: 2, cost_usd: 12 },
+    { model: '<synthetic>', timestamp: 'invalid' },
+    { model: '<synthetic>', timestamp: 'invalid', reasoning_tokens: 7 },
+    { timestamp: 1700000000000, model: 'fixture', input_tokens: 1_000_000 }
+  ], { models: [{ model: 'fixture', provider: 'openai', ratesPerMTok: { input: 2, output: 0 } }] });
+  assert.equal(rows.length, 3);
+  assert.equal(rows[0].eventId, 'old');
+  assert.equal(rows[0].sessionId, 's');
+  assert.equal(rows[0].timestampMs, Date.parse('1999-01-01T00:00:00Z'));
+  assert.equal(rows[0].costUSD, 12);
+  assert.equal(rows[1].timestampMs, 0);
+  assert.equal(rows[1].totalTokens, 7);
+  assert.equal(rows[2].costUSD, 2);
+});
+
+test('live API keeps all event columns and a larger budget window beyond the reuse limit', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'token-work-live-budget-'));
+  const dbPath = join(dir, 'usage.sqlite');
+  const db = openDb(dbPath);
+  const now = Date.now();
+  const event = {
+    eventId: 'new', device: 'demo', source: 'Codex CLI', sessionId: 's', model: 'fixture-unknown',
+    timestamp: new Date(now - 60_000).toISOString(), inputTokens: 1, outputTokens: 2,
+    cacheReadTokens: 4, cacheCreationTokens: 8, reasoningTokens: 16, toolCategory: 'edit', fileExtension: 'ts'
+  };
+  upsertTokenEvent(db, event);
+  db.prepare(`
+    WITH RECURSIVE counter(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM counter WHERE i < 10000)
+    INSERT INTO token_events(event_id, device, source, session_id, timestamp, input_tokens)
+    SELECT 'old-' || i, 'demo', 'Codex CLI', 's', ?, 1 FROM counter
+  `).run(new Date(now - 90 * 60_000).toISOString());
+  upsertBudgetProfile(db, { label: 'day', windowMinutes: 1440, tokenBudget: 20000 });
+  const server = startTestServer({ dbPath });
+  try {
+    const port = await waitForTestServer(server, { path: '/api/source-health' });
+    for (const minutes of [15, 1440, 15]) {
+      const response = await fetch(`http://127.0.0.1:${port}/api/live?windowMinutes=${minutes}`);
+      assert.equal(response.status, 200);
+      const body = await response.json();
+      assert.deepEqual(body.recentEvents[0], { ...event, totalTokens: 31, costUSD: 0 });
+      assert.equal(body.recentEvents.length, minutes === 15 ? 1 : 25);
+      assert.equal(body.totals.requestCount, minutes === 15 ? 1 : 10001);
+      assert.equal(body.budgetWindows[0].totalTokens, 10031);
+    }
+  } finally {
+    db.close();
+    await stopTestServer(server.child);
+    await removeTempDir(dir);
+  }
+});
+
+test('live session and latest run follow commits, timestamp ties and out-of-order backfills', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'token-work-live-runs-'));
+  const dbPath = join(dir, 'usage.sqlite');
+  const db = openDb(dbPath);
+  const now = new Date().toISOString();
+  const insert = db.prepare(`
+    INSERT INTO collection_runs(device, source, status, message, collected_at)
+    VALUES ('demo', 'Codex CLI', 'ok', ?, ?)
+  `);
+  insert.run('first', now);
+  insert.run('second', now);
+  insert.run('backfill', '2000-01-01');
+  upsertSession(db, { device: 'demo', source: 'Codex CLI', sessionId: 's', projectPath: '/old',
+    lastActivity: now, inputTokens: 1, totalTokens: 1 });
+  const server = startTestServer({ dbPath });
+  try {
+    const port = await waitForTestServer(server, { path: '/api/live' });
+    const check = async (message, project) => {
+      const response = await fetch(`http://127.0.0.1:${port}/api/live`);
+      assert.equal(response.status, 200);
+      const body = await response.json();
+      assert.deepEqual(body.latestRun, { device: 'demo', source: 'Codex CLI', status: 'ok', message, collectedAt: now });
+      assert.equal(body.activeSessions[0].projectPath, project);
+      assert.equal(body.latestEventAt, null);
+    };
+    await check('second', '/old');
+    for (const outcome of ['ROLLBACK', 'COMMIT']) {
+      db.exec("BEGIN IMMEDIATE; UPDATE session_usage SET project_path='/new'");
+      insert.run('third', now);
+      await check('second', '/old');
+      db.exec(outcome);
+      if (outcome === 'ROLLBACK') await check('second', '/old');
+    }
+    await check('third', '/new');
+  } finally {
+    db.close();
+    await stopTestServer(server.child);
+    await removeTempDir(dir);
+  }
+});
+
+test('live windows keep ties at the cache boundary, backfills and committed corrections', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'token-work-live-boundary-'));
+  const dbPath = join(dir, 'usage.sqlite');
+  const db = openDb(dbPath);
+  const now = Date.now();
+  const insert = db.prepare(`
+    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < ?)
+    INSERT INTO token_events(event_id, device, source, session_id, timestamp, input_tokens)
+    SELECT ? || i, 'box', 'Codex CLI', 's', ?, ? FROM n
+  `);
+  const ago = minutes => new Date(now - minutes * 60000).toISOString();
+  insert.run(9998, 'recent', ago(3), 1);
+  insert.run(4, 'tie', ago(25), 10);
+  insert.run(1, 'old', ago(95), 100);
+  const server = startTestServer({ dbPath });
+  try {
+    const port = await waitForTestServer(server, { path: '/api/source-health' });
+    const check = async (minutes, count, sum) => {
+      const response = await fetch(`http://127.0.0.1:${port}/api/live?windowMinutes=${minutes}`);
+      assert.equal(response.status, 200);
+      const body = await response.json();
+      assert.equal(body.totals.requestCount, count);
+      assert.equal(body.totals.totalTokens, sum);
+      assert.equal(body.recentEvents.length, 25);
+      // 同时刻没有额外的行号排序契约，逐条对比原查询的顺序。
+      const expected = db.prepare('SELECT event_id FROM token_events WHERE timestamp >= ? ORDER BY timestamp DESC LIMIT 25')
+        .all(ago(minutes)).map(row => row.event_id);
+      assert.deepEqual(body.recentEvents.map(row => row.eventId), expected);
+    };
+    await check(60, 10002, 10038);
+    await check(15, 9998, 9998);
+    await check(120, 10003, 10138);
+    db.exec("BEGIN IMMEDIATE; UPDATE token_events SET input_tokens=4 WHERE event_id='recent1'");
+    await check(60, 10002, 10038);
+    db.exec('COMMIT');
+    await check(60, 10002, 10041);
+    insert.run(1, 'backfill', ago(35), 8);
+    await check(120, 10004, 10149);
+    await check(60, 10003, 10049);
+  } finally {
+    db.close();
+    await stopTestServer(server.child);
+    await removeTempDir(dir);
+  }
+});
+
+test('live SQL columns retain all event fields and handle equal timestamps and invalid dates', () => {
+  const times = ['2026-06-17T16:00:00Z', '2026-06-17T16:00:00Z', '2026-06-17T15:59:59Z', null, 'bad'];
+  const events = times.map((timestamp, i) => ({
+    eventId: 'e' + i, device: 'd', source: 'Codex CLI', sessionId: 's' + i, timestamp,
+    model: i === 1 ? 'gpt-5.4-mini' : 'gpt-5.3-codex', inputTokens: 10, outputTokens: 2,
+    cacheReadTokens: 3, cacheCreationTokens: 4, reasoningTokens: 5, toolCategory: 'edit', fileExtension: 'ts'
+  }));
+  const values = events.map(row => Object.values(row));
+  values.push(['skip', 'd', 'Codex CLI', 's', times[0], '<synthetic>', 0, 0, 0, 0, 0, null, null]);
+  assert.deepEqual(priceLiveEvents(prepareLiveColumns(values), null), normalizeLiveEvents(events, null));
+});
+
+test('compact live metrics preserve pricing, session identities, budget and rolling detail order', () => {
+  const clock = Date.parse('2026-06-17T16:00:00.000Z');
+  const columns = Array.from({ length: 12003 }, (_, i) => [
+    'e' + i, 'box' + i % 2, i % 3 ? 'Codex CLI' : 'Claude Code', 's' + i % 11,
+    new Date(clock - 1000 * Math.floor(i / 2)).toISOString(),
+    i % 2 ? 'gpt-5.4-mini' : 'gpt-5.3-codex', i, i % 7, 10, 3, 4, 'read', 'ts'
+  ]);
+  const rows = priceLiveEvents(prepareLiveColumns(columns), null);
+  const compact = compactLiveWindow(rows);
+  assert.equal(compact.latest, clock);
+  for (const offset of [0, 1000, 60000, 3600000]) {
+    const now = clock + offset;
+    const options = { now, windowMinutes: 65, budgetProfiles: [{ windowMinutes: 90, tokenBudget: 100_000 }] };
+    const since = now - 90 * 60_000;
+    assert.deepEqual(buildLiveSnapshot({ ...options, normalizedEvents: compact.read(since) }),
+      buildLiveSnapshot({ ...options, normalizedEvents: rows.filter(row => row.timestampMs >= since) }));
+  }
+  assert.equal(compactLiveWindow(rows.slice(0, 10000)), null);
+  assert.equal(compactLiveWindow(rows.concat(rows, rows)), null);
+  rows[28].timestamp = 'invalid';
+  assert.equal(compactLiveWindow(rows), null);
+});
+
+test('live pages discard a committed prefix and never mix budgets, prices or tied events', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'token-work-live-pages-'));
+  const dbPath = join(dir, 'usage.sqlite');
+  const db = openDb(dbPath);
+  const ago = (mins: number) => new Date(Date.now() - mins * 60_000).toISOString();
+  const insert = db.prepare(`
+    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < ?)
+    INSERT INTO token_events(event_id,device,source,session_id,timestamp,model,input_tokens)
+    SELECT ? || i,'d','Codex CLI','s',?,'test-page-rate',1000000 FROM n
+  `);
+  insert.run(16500, 'a', ago(2));
+  insert.run(3000, 'b', ago(55));
+  const pricing = join(dir, 'pricing.json');
+  const price = rate => writeFileSync(pricing, JSON.stringify({ models: [
+    { provider: 'openai', model: 'test-page-rate', ratesPerMTok: { input: rate, output: 0 } }
+  ] }));
+  price(2);
+  const hook = join(dir, 'commit.mjs');
+  // 第一页读事务结束后用第二条连接真实提交，覆盖刚读的行和未读的行。
+  writeFileSync(hook, `
+    import { DatabaseSync } from 'node:sqlite';
+    const {prepare, exec} = DatabaseSync.prototype;
+    let armed = false, done = false;
+    DatabaseSync.prototype.prepare = function(sql, ...args) {
+      if (sql.includes('SELECT event_id, device, source, session_id, timestamp, model') && sql.includes('timestamp >=')) armed = true;
+      return prepare.call(this, sql, ...args);
+    };
+    DatabaseSync.prototype.exec = function(sql, ...args) {
+      const result = exec.call(this, sql, ...args);
+      if (armed && !done && sql === 'COMMIT') {
+        done = true;
+        const other = new DatabaseSync(process.env.DB_PATH);
+        try { other.exec("UPDATE token_events SET input_tokens=2000000 WHERE event_id IN ('a1','b1')"); }
+        finally { other.close(); }
+      }
+      return result;
+    };
+  `);
+  const server = startTestServer({ dbPath, env: {
+    TOKEN_WORK_PRICING_CACHE: pricing, NODE_OPTIONS: '--import=' + pathToFileURL(hook).href
+  } });
+  try {
+    const port = await waitForTestServer(server, { path: '/api/source-health' });
+    const check = async (minutes, count, millions, rate) => {
+      const res = await fetch(`http://127.0.0.1:${port}/api/live?windowMinutes=${minutes}`);
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.totals.requestCount, count);
+      assert.equal(body.totals.totalTokens, millions * 1000000);
+      assert.equal(body.totals.costUSD, millions * rate);
+      assert.equal(body.recentEvents.length, 25);
+      assert.ok(body.recentEvents.every(r => r.eventId.startsWith('a') && r.timestamp));
+      return body;
+    };
+    for (let i = 0; i < 3; i++) await check(60, 19500, 19502, 2);
+    await check(15, 16500, 16501, 2);
+    price(10);
+    await check(60, 19500, 19502, 10);
+    upsertBudgetProfile(db, { label: 'day', windowMinutes: 1440, tokenBudget: 10000 });
+    db.exec("DELETE FROM token_events WHERE event_id='b1'");
+    const after = await check(15, 16500, 16501, 10);
+    assert.equal(after.budgetWindows[0].totalTokens, 19500 * 1000000);
+  } finally {
+    await stopTestServer(server.child);
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('a verified window reuses prices only for an identical visible prefix', () => {
+  const end = Date.parse('2026-12-20T04:00:00.000Z');
+  const columns = Array.from({ length: 10008 }, (_, i) => [
+    'i' + i, 'box', 'Codex CLI', 'session', new Date(end - i * 1000).toISOString(),
+    i % 2 ? 'gpt-5.4-mini' : 'gpt-5.3-codex', 200, 12, 34, 56, 78, 'read', 'ts'
+  ]);
+  const original = priceLiveEvents(prepareLiveColumns(columns), null);
+  const packed = compactLiveWindow(original);
+  const since = end - 10005 * 1000;
+  const next = prepareLiveColumns(columns.slice(0, 10006));
+  assert.equal(packed.matches(next, since), true);
+  assert.deepEqual(next, original.slice(0, next.length));
+  assert.equal(packed.matches(next.slice(0, -1), since), false);
+  for (const [i, field] of [[0, 'eventId'], [24, 'toolCategory'], [18, 'fileExtension'],
+    [25, 'device'], [302, 'source'], [750, 'model'], [400, 'sessionId'], [10005, 'timestamp'],
+    [501, 'inputTokens'], [501, 'outputTokens'], [501, 'cacheReadTokens'],
+    [501, 'cacheCreationTokens'], [501, 'reasoningTokens']] as const) {
+    const changed = next.slice();
+    changed[i] = { ...next[i], [field]: 'different' };
+    assert.equal(packed.matches(changed, since), false, field);
+  }
+  assert.equal(packed.matches(next, since), true);
+});
+
+test('live revalidation keeps new runs, tied detail IDs and equal-total bucket corrections', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'token-work-live-recheck-'));
+  const dbPath = join(dir, 'usage.sqlite');
+  const db = openDb(dbPath);
+  const stamp = new Date(Date.now() - 60000).toISOString();
+  db.prepare(`
+    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 10100)
+    INSERT INTO token_events(event_id,device,source,session_id,timestamp,model,input_tokens)
+    SELECT 't' || i,'d','Codex CLI','s',?,'gpt-5.3-codex',1000 FROM n
+  `).run(stamp);
+  const server = startTestServer({ dbPath });
+  try {
+    const port = await waitForTestServer(server, { path: '/api/source-health' });
+    const read = async () => {
+      const response = await fetch('http://127.0.0.1:' + port + '/api/live?windowMinutes=15');
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    const before = await read();
+    for (const message of ['one', 'two', 'three']) {
+      db.prepare("INSERT INTO collection_runs(device,source,status,message,collected_at) VALUES('d','Codex CLI','ok',?,?)")
+        .run(message, stamp);
+      const current = await read();
+      assert.equal(current.latestRun.message, message);
+      assert.deepEqual(current.totals, before.totals);
+    }
+    // 同版本重复命中，外部连接回填更高的 id、删除并列最新行后仍按采集时间取值。
+    assert.equal((await read()).latestRun.message, 'three');
+    db.exec("INSERT INTO collection_runs(device,source,status,message,collected_at) VALUES('d','Codex CLI','ok','older','2000-01-01')");
+    assert.equal((await read()).latestRun.message, 'three');
+    db.exec("DELETE FROM collection_runs WHERE message='three'");
+    assert.equal((await read()).latestRun.message, 'two');
+    assert.equal((await read()).latestRun.message, 'two');
+    db.exec('DELETE FROM collection_runs');
+    assert.equal((await read()).latestRun, null);
+    assert.equal((await read()).latestRun, null);
+    db.exec("UPDATE token_events SET input_tokens=0,output_tokens=1000 WHERE event_id='t1'");
+    for (let i = 0; i < 2; i++) {
+      const changed = await read();
+      assert.equal(changed.totals.outputTokens, 1000);
+      assert.equal(changed.totals.inputTokens, 10099000);
+      assert.notEqual(changed.totals.costUSD, before.totals.costUSD);
+    }
+    db.prepare("UPDATE token_events SET event_id='new-id',tool_category='write' WHERE event_id=?")
+      .run(before.recentEvents[0].eventId);
+    const last = await read();
+    assert.equal(last.recentEvents[0].eventId, 'new-id');
+    assert.equal(last.recentEvents[0].toolCategory, 'write');
+  } finally {
+    db.close();
+    await stopTestServer(server.child);
+    await removeTempDir(dir);
+  }
+});
+
+test('streamed live prefixes agree with complete rows after a shrink and an expansion', () => {
+  const now = Date.parse('2026-06-17T16:00:00Z');
+  const columns = Array.from({ length: 15000 }, (_, i) => [
+    'id' + i, 'd' + i % 2, i % 3 ? 'Codex CLI' : 'Claude Code', 's' + i % 53,
+    new Date(now - Math.floor(i / 3) * 1000).toISOString(),
+    i % 2 ? 'gpt-5.4-mini' : 'gpt-5.3-codex', i % 97, i % 7, 10, 3, 4, 'edit', 'ts'
+  ]);
+  const rows = priceLiveEvents(prepareLiveColumns(columns), null);
+  const window = compactLiveWindow(rows);
+  const since = rows[11999].timestampMs;
+  const shorter = prepareLiveColumns(columns.slice(0, 12000));
+  assert.ok(window.matches(shorter, since));
+  const tail = rows.slice(12000);
+  for (const windowMinutes of [0.5, 1, 15, 120, 10080]) {
+    for (const budgetProfiles of [[], [{ windowMinutes: 90, tokenBudget: 1_000_000 }]]) {
+      const options = { now, windowMinutes, budgetProfiles };
+      const expected = buildLiveSnapshot({ ...options, normalizedEvents: rows });
+      const actual = buildLiveSnapshot({ ...options, normalizedEvents: tail, packedPrefix: { window, since } });
+      assert.deepEqual(actual, expected);
+      assert.equal(actual.recentEvents[0].eventId, 'id0');
+    }
+  }
+});
+
+test('a committed correction replaces a packed prefix while expanding across multiple pages', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'token-work-expand-'));
+  const dbPath = join(dir, 'usage.sqlite');
+  const db = openDb(dbPath);
+  const add = db.prepare(`
+    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < ?)
+    INSERT INTO token_events(event_id, device, source, session_id, timestamp, model, input_tokens)
+    SELECT ? || i,'d','Codex CLI','s',?,'gpt-5.3-codex',1 FROM n
+  `);
+  const ago = minutes => new Date(Date.now() - minutes * 60000).toISOString();
+  add.run(11000, 'a', ago(3));
+  add.run(16500, 'b', ago(120));
+  add.run(8000, 'c', ago(240));
+  const hook = join(dir, 'expand.mjs');
+  writeFileSync(hook, `
+    import { DatabaseSync } from 'node:sqlite';
+    const { prepare, exec } = DatabaseSync.prototype;
+    let armed = false, done = false;
+    DatabaseSync.prototype.prepare = function(sql, ...args) {
+      if (sql.includes('token_work_live_event') && sql.includes('timestamp < ?')) armed = true;
+      return prepare.call(this, sql, ...args);
+    };
+    DatabaseSync.prototype.exec = function(sql, ...args) {
+      const result = exec.call(this, sql, ...args);
+      if (sql === 'COMMIT' && armed && !done) {
+        done = true;
+        const other = new DatabaseSync(process.env.DB_PATH);
+        try { other.exec("UPDATE token_events SET input_tokens = 2 WHERE event_id IN ('a1','b1','c1')"); }
+        finally { other.close(); }
+      }
+      return result;
+    };
+  `);
+  const server = startTestServer({ dbPath, env: { NODE_OPTIONS: '--import=' + pathToFileURL(hook).href } });
+  try {
+    const port = await waitForTestServer(server, { path: '/api/source-health' });
+    const read = async minutes => {
+      const res = await fetch('http://127.0.0.1:' + port + '/api/live?windowMinutes=' + minutes);
+      assert.equal(res.status, 200);
+      return (await res.json()).totals;
+    };
+    assert.equal((await read(15)).inputTokens, 11000);
+    const all = await read(1440);
+    assert.equal(all.requestCount, 35500);
+    assert.equal(all.inputTokens, 35503);
+    assert.equal((await read(15)).inputTokens, 11001);
+  } finally {
+    db.close();
+    await stopTestServer(server.child);
+    await removeTempDir(dir);
+  }
+});
+
+test('live focus keeps interleaved session IDs separate across devices and sources beyond the shortcut limit', () => {
+  const now = new Date('2026-08-12T12:00:00Z');
+  const event = (device, source, sessionId, inputTokens, model = 'gpt-5.6-sol') => ({
+    device, source, sessionId, model, inputTokens, timestamp: '2026-08-12T11:55:00Z'
+  });
+  const tokenEvents = [
+    event('a', 'Codex CLI', 'shared', 7000),
+    ...Array.from({ length: 105 }, (_, i) => event('a', 'Codex CLI', 'session-' + i, 1)),
+    event('b', 'Codex CLI', 'shared', 11000),
+    event('a', 'Codex Desktop', 'shared', 10000),
+    event('a', 'Codex CLI', 'shared', 8000, 'gpt-5.6-terra')
+  ];
+  const result = buildLiveSnapshot({ now, windowMinutes: 60, tokenEvents });
+  const focus = result.warnings.find(row => row.type === 'current-model-focus');
+  assert.equal(focus.message, '当前主窗口使用 gpt-5.6-terra');
+  assert.match(focus.evidence, /15,000 tokens.*2 个 token event.*Codex CLI/);
+  assert.equal(result.totals.requestCount, 109);
+});
+
+test('compact extensions preserve ordered prices, three device identities, budgets and exact integer limits', () => {
+  const end = Date.parse('2026-12-24T12:00:00.000Z');
+  const columns = Array.from({ length: 33000 }, (_, i) => [
+    'event-' + i, 'device-' + i % 3, i % 7 ? 'Codex CLI' : 'Codex Desktop', 'same-session',
+    new Date(end - Math.floor(i / 2) * 1000).toISOString(), 'gpt-5.3-codex',
+    i === 25200 ? 0xffffffff : i % 9, 11, 10, 1, 5, 'edit', 'ts'
+  ]);
+  const rows = priceLiveEvents(prepareLiveColumns(columns), null);
+  const first = compactLiveWindow(rows.slice(0, 18000));
+  const full = compactLiveWindow(rows.slice(18000), first);
+  assert.equal(full.length, rows.length);
+  const raw = prepareLiveColumns(columns);
+  assert.ok(full.matches(raw, full.oldest));
+  assert.deepEqual(raw, rows);
+  const actual = { ...raw[25200] };
+  raw[25200].inputTokens--;
+  raw[25200].cacheCreationTokens++;
+  assert.equal(full.matches(raw, full.oldest), false);
+  raw[25200] = actual;
+  for (const windowMinutes of [2, 1440, 10080]) {
+    const options = { now: end, windowMinutes, budgetProfiles: [
+      { windowMinutes: 30, tokenBudget: 10000, source: 'Codex CLI' },
+      { windowMinutes: 10080, costBudgetUSD: 42 }
+    ] };
+    assert.deepEqual(buildLiveSnapshot({ ...options, packedPrefix: { window: full, since: full.oldest } }),
+      buildLiveSnapshot({ ...options, normalizedEvents: rows }));
+  }
+  for (const inputTokens of [2 ** 32, 1.25]) {
+    const tail = rows.slice(18000);
+    tail[0] = { ...tail[0], inputTokens };
+    assert.equal(compactLiveWindow(tail, first), null);
+  }
+  const older = end - 2 ** 32;
+  const old = { ...rows.at(-1), timestampMs: older, timestamp: new Date(older).toISOString() };
+  assert.equal(compactLiveWindow([...rows.slice(18000), old], first), null);
+  const diverse = rows.slice(18000);
+  for (let i = 0; i < 257; i++) diverse[i] = { ...diverse[i], model: 'different-' + i };
+  assert.equal(compactLiveWindow(diverse, first), null);
+  assert.equal(compactLiveWindow(Array(60000).fill(rows[0])), null);
+  assert.equal(first.length, 18000);
+});
+
+test('live API expands then rechecks the oldest tied rows after a commit and a shorter verification', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'token-work-live-extend-'));
+  const dbPath = join(dir, 'usage.sqlite');
+  const db = openDb(dbPath);
+  const insert = db.prepare(`
+    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 17000)
+    INSERT INTO token_events(event_id, device, source, session_id, timestamp, model, input_tokens)
+    SELECT ? || i, 'box', 'Codex CLI', 's', ?, 'gpt-5.3-codex', 1 FROM n
+  `);
+  insert.run('new-', new Date(Date.now() - 60000).toISOString());
+  insert.run('old-', new Date(Date.now() - 3600000).toISOString());
+  const server = startTestServer({ dbPath });
+  try {
+    const port = await waitForTestServer(server, { path: '/api/source-health' });
+    const check = async (minutes, count, expected) => {
+      const r = await fetch('http://127.0.0.1:' + port + '/api/live?windowMinutes=' + minutes);
+      assert.equal(r.status, 200);
+      const result = await r.json();
+      assert.equal(result.totals.requestCount, count);
+      assert.equal(result.totals.inputTokens, expected);
+      assert.equal(result.recentEvents.length, 25);
+      assert.ok(result.recentEvents.every(row => row.eventId.startsWith('new-')));
+    };
+    await check(15, 17000, 17000);
+    await check(1440, 34000, 34000);
+    await check(1440, 34000, 34000);
+    db.exec("UPDATE token_events SET input_tokens=5 WHERE event_id='old-1'");
+    await check(15, 17000, 17000);
+    await check(1440, 34000, 34004);
+    await check(1440, 34000, 34004);
+    db.exec("UPDATE token_events SET input_tokens=4294967296 WHERE event_id='old-1'");
+    await check(1440, 34000, 33999 + 2 ** 32);
+    await check(1440, 34000, 33999 + 2 ** 32);
+  } finally {
+    await stopTestServer(server.child);
+    db.close();
+    await removeTempDir(dir);
+  }
+});
+
+test('rechecking a packed prefix without filling temporary rows preserves the shortened window', () => {
+  const end = Date.parse('2026-12-23T12:00:00Z');
+  const input = Array.from({ length: 10500 }, (_, i) => [
+    'e' + i, 'd' + i % 2, 'Codex CLI', 's' + i % 100,
+    new Date(end - i * 1000).toISOString(), 'gpt-5.3-codex', i, 2, 3, 4, 5, 'edit', 'ts'
+  ]);
+  const window = compactLiveWindow(priceLiveEvents(prepareLiveColumns(input), null));
+  const current = prepareLiveColumns(input.slice(0, 10080));
+  const since = end - 10079 * 1000;
+  assert.equal(window.matches(current, since, false), true);
+  assert.equal(current[0].timestampMs, 0);
+  assert.equal(current.at(-1).costUSD, 0);
+  const options = { now: end, windowMinutes: 10080 };
+  const actual = buildLiveSnapshot({ ...options, packedPrefix: { window, since } });
+  const expected = buildLiveSnapshot({ ...options, normalizedEvents: priceLiveEvents(current, null) });
+  assert.deepEqual(actual, expected);
+  current.at(-1).outputTokens++;
+  assert.equal(window.matches(current, since, false), false);
+});
+
+test('live pages keep all details after clock rollback and a correction beyond the first page', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'token-work-live-details-'));
+  const dbPath = join(dir, 'usage.sqlite');
+  const db = openDb(dbPath);
+  const now = Date.parse('2026-12-20T12:00:00.000Z');
+  const hook = join(dir, 'rollback.mjs');
+  // 真实查询读完第二页后回拨时钟。原来的首批事件此时全部在未来。
+  writeFileSync(hook, `
+    import { DatabaseSync } from 'node:sqlite';
+    let time = ${now};
+    globalThis.Date = class extends Date {
+      constructor(...args) { super(...(args.length ? args : [time])); }
+      static now() { return time; }
+    };
+    const prepare = DatabaseSync.prototype.prepare;
+    DatabaseSync.prototype.prepare = function(sql, ...args) {
+      const statement = prepare.call(this, sql, ...args);
+      if (sql.includes('SUM(token_work_live_event') && sql.includes('timestamp < ?')) {
+        const get = statement.get;
+        statement.get = function(...values) {
+          const result = get.apply(this, values);
+          time = ${now - 10 * 60_000};
+          return result;
+        };
+      }
+      return statement;
+    };
+  `);
+  const add = db.prepare(`
+    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < ?)
+    INSERT INTO token_events(event_id, device, source, session_id, timestamp, input_tokens, tool_category, file_extension)
+    SELECT ? || i, 'box', 'Codex CLI', 's', ?, 1, 'edit', 'ts' FROM n
+  `);
+  add.run(16400, 'new-', new Date(now - 60000).toISOString());
+  add.run(30, 'old-', new Date(now - 15 * 60000).toISOString());
+  const server = startTestServer({ dbPath, env: { NODE_OPTIONS: '--import=' + pathToFileURL(hook).href } });
+  try {
+    const port = await waitForTestServer(server, { path: '/api/source-health' });
+    const read = async () => {
+      const response = await fetch('http://127.0.0.1:' + port + '/api/live?windowMinutes=60');
+      assert.equal(response.status, 200);
+      const body = await response.json();
+      assert.equal(body.totals.requestCount, 30);
+      assert.equal(body.recentEvents.length, 25);
+      assert.ok(body.recentEvents.every(row => row.eventId.startsWith('old-') && row.toolCategory === 'edit' && row.fileExtension === 'ts'));
+      return body.totals.inputTokens;
+    };
+    assert.equal(await read(), 30);
+    db.exec("UPDATE token_events SET input_tokens=201 WHERE event_id='old-12'");
+    assert.equal(await read(), 230);
+  } finally {
+    db.close();
+    await stopTestServer(server.child);
+    await removeTempDir(dir);
+  }
+});
+
+test('live timestamps preserve ISO offsets, epoch zero and invalid input handling', () => {
+  const times = ['2026-12-22T23:59:59.999+08:00', '2026-12-22T16:00:00Z', '1970-01-01T00:00:00Z', 'invalid', null, 1700000000000];
+  const rows = normalizeLiveEvents(times.map((timestamp, i) => ({ eventId: String(i), timestamp, inputTokens: 1 })), null);
+  assert.deepEqual(rows.map(row => row.timestampMs), times.map(t => new Date(t || 0).getTime() || 0));
+});
+
+test('packed timestamps keep exact UTC spelling across leap days, midnight and the epoch', () => {
+  for (const midnight of ['1970-01-01', '2000-03-01', '2028-02-29']) {
+    const end = Date.parse(midnight + 'T00:00:00.000Z') + 5000;
+    const rows = priceLiveEvents(prepareLiveColumns(Array.from({ length: 10001 }, (_, i) => [
+      'e' + i, 'device', 'Codex CLI', 's', new Date(end - i).toISOString(), 'gpt-5.3-codex',
+      1, 0, 0, 0, 0, null, null
+    ])), null);
+    const packed = compactLiveWindow(rows);
+    assert.ok(packed);
+    assert.ok(packed.matches(rows, end - 10000, false));
+    const index = 5001;
+    const original = rows[index];
+    for (let i = 0; i < 24; i++) {
+      const timestamp = original.timestamp.slice(0, i) + 'x' + original.timestamp.slice(i + 1);
+      rows[index] = { ...original, timestamp };
+      assert.equal(packed.matches(rows, end - 10000, false), false);
+      assert.equal(compactLiveWindow(rows), null);
+    }
+    rows[index] = { ...original, timestamp: original.timestamp.slice(0, 11) + '24:00:00.000Z' };
+    assert.equal(packed.matches(rows, end - 10000, false), false);
+    rows[index] = { ...original, timestampMs: original.timestampMs - 1 };
+    assert.equal(compactLiveWindow(rows), null);
+  }
+});
+
+test('live pricing keeps zero placeholders, fractional costs and millisecond timestamps separate', () => {
+  const timestamp = '2026-12-27T16:00:00.001Z';
+  const rows = prepareLiveColumns([
+    ['e1', 'd', 'Codex CLI', 's', timestamp, 'gpt-5.3-codex', 1, 0, 0, 0, 0, null, null],
+    ['e2', 'd', 'Codex CLI', 's', 'bad', 'unknown', 2, 0, 0, 0, 0, null, null]
+  ]);
+  assert.deepEqual(rows.map(row => [row.timestampMs, row.costUSD]), [[0, 0], [0, 0]]);
+  const [priced, unknown] = priceLiveEvents(rows, null);
+  assert.equal(priced.timestampMs, Date.parse(timestamp));
+  assert.ok(priced.costUSD > 0 && priced.costUSD < 1);
+  assert.equal(unknown.timestampMs, 0);
+  assert.equal(unknown.costUSD, 0);
+  const [supplied] = normalizeLiveEvents([{ timestamp, inputTokens: 1, costUSD: 0.000013 }], null);
+  assert.equal(supplied.costUSD, 0.000013);
+  assert.equal(supplied.timestampMs, priced.timestampMs);
+});
+
+test('live revalidation discards a verified page after an external commit and detects a missing tail', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'token-work-live-cross-page-'));
+  const dbPath = join(dir, 'usage.sqlite');
+  const db = openDb(dbPath);
+  const hook = join(dir, 'writer.mjs');
+  const armed = join(dir, 'armed');
+  // 首次建窗后才启用。读完新快照第一页，另一连接修改该页的用量并保留总量。
+  writeFileSync(hook, `
+    import { DatabaseSync } from 'node:sqlite';
+    import { existsSync, unlinkSync } from 'node:fs';
+    const prepare = DatabaseSync.prototype.prepare;
+    const exec = DatabaseSync.prototype.exec;
+    let page = false;
+    DatabaseSync.prototype.prepare = function(sql, ...args) {
+      if (sql.includes('token_work_live_event') && existsSync(process.env.ARMED)) page = true;
+      return prepare.call(this, sql, ...args);
+    };
+    DatabaseSync.prototype.exec = function(sql, ...args) {
+      const result = exec.call(this, sql, ...args);
+      if (sql === 'COMMIT' && page) {
+        page = false;
+        unlinkSync(process.env.ARMED);
+        const writer = new DatabaseSync(process.env.DB_PATH);
+        try { writer.exec("UPDATE token_events SET input_tokens=1, output_tokens=2 WHERE event_id='e1'"); }
+        finally { writer.close(); }
+      }
+      return result;
+    };
+  `);
+  db.prepare(`
+    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 20500)
+    INSERT INTO token_events(event_id, device, source, session_id, timestamp, model, input_tokens)
+    SELECT 'e' || i, 'box', 'Codex CLI', 's', strftime('%Y-%m-%dT%H:%M:%fZ', ?, '-' || (i/2) || ' seconds'),
+      'gpt-5.3-codex', 3 FROM n
+  `).run(new Date(Date.now() - 60_000).toISOString());
+  const server = startTestServer({ dbPath, env: { ARMED: armed, NODE_OPTIONS: '--import=' + pathToFileURL(hook).href } });
+  try {
+    const port = await waitForTestServer(server, { path: '/api/source-health' });
+    const read = async () => {
+      const res = await fetch('http://127.0.0.1:' + port + '/api/live?windowMinutes=1440');
+      assert.equal(res.status, 200);
+      return res.json();
+    };
+    assert.equal((await read()).totals.inputTokens, 61500);
+    db.exec("UPDATE token_events SET tool_category='edit' WHERE event_id='e20000'");
+    writeFileSync(armed, '');
+    const changed = await read();
+    assert.equal(changed.totals.inputTokens, 61498);
+    assert.equal(changed.totals.outputTokens, 2);
+    assert.equal(changed.recentEvents[0].outputTokens, 2);
+    db.exec("DELETE FROM token_events WHERE event_id='e20500'");
+    assert.equal((await read()).totals.requestCount, 20499);
+    db.exec("UPDATE token_events SET input_tokens=2, cache_read_tokens=1 WHERE event_id='e19000'");
+    const corrected = await read();
+    assert.equal(corrected.totals.inputTokens, 61494);
+    assert.equal(corrected.totals.cacheReadTokens, 1);
+    assert.deepEqual((await read()).totals, corrected.totals);
+  } finally {
+    await stopTestServer(server.child);
+    db.close();
     await removeTempDir(dir);
   }
 });

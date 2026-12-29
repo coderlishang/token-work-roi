@@ -137,3 +137,33 @@ test('plan reports lazy-mode reduction and attaches suggestions', () => {
   assert.equal(attached[0].autoSuggestion.canApply, true);
   assert.equal(attached[1].autoSuggestion, null);
 });
+
+test('estimated remaining count uses the first ranked match and isolates devices and sources', () => {
+  const session = { ...baseSession, projectPath: null, sessionId: 's', inputTokens: 0, totalTokens: 0 };
+  const linked = { ...session, outputUrl: 'https://example.com/doc', outputType: '文档' };
+  const plan = buildAutoAttributionPlan({
+    sessions: [linked, { ...session, ruleProjectAlias: 'top' },
+      { ...session, device: 'another' }, { ...session, source: 'WorkBuddy' }],
+    now: new Date('2026-07-01T00:00:00Z')
+  });
+  assert.equal(plan.highConfidenceCount, 2);
+  assert.equal(plan.suggestions[0].applicableValues.projectAlias, 'top');
+  assert.equal(plan.estimatedRemainingUnattributed, 4);
+  const separate = buildAutoAttributionPlan({
+    sessions: [linked, { ...session, device: 'another' }, { ...session, source: 'WorkBuddy' }],
+    now: new Date('2026-07-01T00:00:00Z')
+  });
+  assert.equal(separate.estimatedRemainingUnattributed, 2);
+});
+
+test('automatic fields keep order and skip equal values after whitespace normalization', () => {
+  const suggestion = buildAutoAttributionSuggestion({
+    ...baseSession, projectAlias: 'Token   Work', note: 'keep',
+    taskType: '功能开发', outputUrl: 'https://example.org/pull/42', outputType: 'PR'
+  });
+  const fields = ['outputStatus', 'workPurpose', 'workStage', 'valueLevel'];
+  assert.deepEqual(suggestion.changedFields, fields);
+  assert.deepEqual(suggestion.applicableFields, fields);
+  assert.deepEqual(Object.keys(suggestion.applicableValues), fields);
+  assert.equal(suggestion.values.note, 'keep');
+});
