@@ -1695,9 +1695,50 @@ test('大窗口明细页保留并列事件，后续页完整计入五类用量',
       assert.equal(recentEvents.length, 25);
       assert.ok(recentEvents.every(row => row.eventId.startsWith('top-') && row.toolCategory === 'edit' && row.fileExtension === 'ts'));
     }
+    // 超过常规列上限后，最后一个时间组的溢出也必须全量回读。
+    add.run(41153, 'more-', new Date(now - 240000).toISOString());
+    for (const output of [65535, 65536]) {
+      db.prepare("UPDATE token_events SET output_tokens = ? WHERE event_id = 'more-1'").run(output);
+      const { totals } = await (await fetch(`http://127.0.0.1:${port}/api/live?windowMinutes=8640`)).json();
+      assert.equal(totals.requestCount, 58280);
+      assert.equal(totals.totalTokens, 58280 * 15 - 2 + output);
+    }
   } finally {
     await stopTestServer(server.child);
     db.close();
     await removeTempDir(dir);
   }
+});
+
+test('紧凑列在 2 MiB 边界保留高位推理用量，初读和更正都拒绝溢出', () => {
+  const now = Date.parse('2026-12-29T00:00:00.000Z');
+  const columns = liveColumns(null, true);
+  const push = (i: number, output = 65535, reasoning = 32768) => columns.push(
+    String(i), 'dev', 'src', 's', new Date(now - i).toISOString(), 'm',
+    70000, output, 80000, 90000, reasoning, null, null
+  );
+  for (let i = 0; i < 65561; i++) push(i);
+  assert.equal(columns.failed, false);
+  assert.equal(columns.window.length, 65561);
+  const at = now - 2073;
+  const row = columns.window.read(at).at(-1);
+  assert.equal(row.outputTokens, 65535);
+  assert.equal(row.reasoningTokens, 32768);
+  assert.equal(row.totalTokens, 338303);
+  const updated = columns.window.revise(at, at, [{ ...row, outputTokens: 0, reasoningTokens: 65535 }]);
+  assert.ok(updated);
+  assert.equal(updated.read(at).at(-1).reasoningTokens, 65535);
+  assert.equal(updated.read(at).at(-1).outputTokens, 0);
+  assert.equal(columns.window.read(at).at(-1).reasoningTokens, 32768);
+  for (const change of [{ outputTokens: 65536 }, { reasoningTokens: 65536 }, { reasoningTokens: 1.5 }]) {
+    assert.equal(columns.window.revise(at, at, [{ ...row, ...change }]), null);
+  }
+  push(65561);
+  assert.equal(columns.failed, true);
+  const overflow = liveColumns(null, true);
+  for (let i = 0; i < 26; i++) {
+    overflow.push(String(i), 'dev', 'src', 's', new Date(now - i).toISOString(), 'm',
+      1, 65536, 2, 3, 4, null, null);
+  }
+  assert.equal(overflow.failed, true);
 });

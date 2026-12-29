@@ -64,7 +64,7 @@ import {
 } from './db.ts';
 import { loadCollectorConfig } from './collector-config.ts';
 import { detectCollectors, LIVE_COLLECT_SOURCES, scheduledCollectNodeArgs, manualCollectNodeArgs } from './collector-registry.ts';
-import { liveColumns, buildLiveSnapshot, prepareLiveSessions, compactLiveWindow, appendLiveEvent, type LiveRows, priceLiveEvents } from './live.ts';
+import { liveColumns, liveRowLimit, packedLiveRowLimit, buildLiveSnapshot, prepareLiveSessions, compactLiveWindow, appendLiveEvent, type LiveRows, priceLiveEvents } from './live.ts';
 import { getUsdCnyExchangeRate } from './exchange-rate.ts';
 import { buildSourceHealth } from './source-health.ts';
 import { buildProjectCoverage, buildReviewWorkflow } from './project-coverage.ts';
@@ -655,8 +655,14 @@ async function handleApi(req, url, res) {
       const firstPage = (before: string | null, prefix: LiveRows = []) =>
         livePage(since, before, slice, [], false, () => {
           if (budgetProfiles.length || prefix.length > 10_000) return;
-          if (db.prepare('SELECT 1 FROM token_events WHERE timestamp >= ? ORDER BY timestamp DESC LIMIT 1 OFFSET 58279').get(since)) return;
-          columns = liveColumns(pricingData);
+          // 沿时间索引跳过常规容量，只计数到紧凑列的上限再多一行。
+          const extra = Number(db.prepare(`
+            SELECT COUNT(*) AS n FROM (
+              SELECT 1 FROM token_events WHERE timestamp >= ? ORDER BY timestamp DESC LIMIT ? OFFSET ?
+            )
+          `).get(since, packedLiveRowLimit - liveRowLimit + 1, liveRowLimit).n);
+          if (extra > packedLiveRowLimit - liveRowLimit) return;
+          columns = liveColumns(pricingData, extra > 0);
           for (const row of prefix) columns.append(row);
           return columns;
         });

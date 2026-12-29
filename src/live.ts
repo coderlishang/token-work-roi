@@ -1292,8 +1292,31 @@ export function compactLiveWindow(rows: LiveRows, prefix?: {
   };
 }
 
-// 分页读取时只保留最近 25 行明细。每段包含 2048 个 36 字节的尾行，最后一段受 2 MiB 上限约束。
-export function liveColumns(pricingData: PricingData | null) {
+// 前 25 行保留明细。尾行包含双精度成本和 7 个或 6 个 32 位整数。
+const columnBytes = 2 * 1024 * 1024;
+export const liveRowLimit = 25 + Math.floor(columnBytes / 36);
+export const packedLiveRowLimit = 25 + Math.floor(columnBytes / 32);
+
+export function liveColumns(pricingData: PricingData | null, packed = false) {
+  const stride = packed ? 6 : 7;
+  const capacityLimit = (packed ? packedLiveRowLimit : liveRowLimit) - 25;
+  // 仅在常规列放不下时合并输出和推理。首读与局部更正共用无损校验。
+  function storeUsage(data: Uint32Array, p: number, row: LiveRows[number]) {
+    data[p + 2] = row.inputTokens;
+    data[p + 4] = row.cacheReadTokens;
+    data[p + 5] = row.cacheCreationTokens;
+    if (data[p + 2] !== row.inputTokens || data[p + 4] !== row.cacheReadTokens ||
+        data[p + 5] !== row.cacheCreationTokens) return false;
+    if (packed) {
+      if ((row.outputTokens & 0xffff) !== row.outputTokens || (row.reasoningTokens & 0xffff) !== row.reasoningTokens) return false;
+      data[p + 3] = row.outputTokens | (row.reasoningTokens << 16);
+      return true;
+    }
+    data[p + 3] = row.outputTokens;
+    data[p + 6] = row.reasoningTokens;
+    return data[p + 3] === row.outputTokens && data[p + 6] === row.reasoningTokens;
+  }
+
   const price = livePricer(pricingData);
   let day = '', midnight = 0;
   let priorDevice = '', priorSource = '', priorSession = '', priorModel = '', code = 0;
@@ -1321,7 +1344,7 @@ export function liveColumns(pricingData: PricingData | null) {
     function revise(from: number, through: number, rows: LiveRows) {
       if (segments !== blocks || recent.length !== 25 || through >= recent[24].timestampMs || !rows.length) return null;
       let low = 0, high = count;
-      const at = (n: number) => latest - segments[Math.floor(n / blockSize)].data[n % blockSize * 7];
+      const at = (n: number) => latest - segments[Math.floor(n / blockSize)].data[n % blockSize * stride];
       while (low < high) {
         const mid = (low + high) >>> 1;
         if (at(mid) > through) low = mid + 1;
@@ -1333,7 +1356,7 @@ export function liveColumns(pricingData: PricingData | null) {
       for (let n = low; n < end; n++) {
         const row = rows[n - low];
         if (row.timestampMs !== at(n)) return null;
-        const block = Math.floor(n / blockSize), i = n % blockSize, p = i * 7;
+        const block = Math.floor(n / blockSize), i = n % blockSize, p = i * stride;
         if (next[block] === segments[block]) {
           next[block] = { data: segments[block].data.slice(), costs: segments[block].costs.slice() };
         }
@@ -1341,11 +1364,7 @@ export function liveColumns(pricingData: PricingData | null) {
         const code = data[p + 1];
         if (row.device !== names[code & 127] || row.source !== names[(code >>> 7) & 127]
           || row.model !== names[(code >>> 14) & 127] || row.sessionId !== sessions[code >>> 21]) return null;
-        let k = p + 2;
-        for (const value of [row.inputTokens, row.outputTokens, row.cacheReadTokens, row.cacheCreationTokens, row.reasoningTokens]) {
-          if ((value >>> 0) !== value) return null;
-          data[k++] = value;
-        }
+        if (!storeUsage(data, p, row)) return null;
         costs[i] = row.costUSD;
       }
       return publish(next);
@@ -1366,7 +1385,7 @@ export function liveColumns(pricingData: PricingData | null) {
         }
         const row = liveEvent(null, '', '', '', null, '', 0, 0, 0, 0, 0, null, null, 0);
         for (const { data, costs } of segments) {
-          for (let i = 0, p = 0; i < costs.length && seen < count + 25; i++, p += 7) {
+          for (let i = 0, p = 0; i < costs.length && seen < count + 25; i++, p += stride) {
             row.timestampMs = latest - data[p];
             if (row.timestampMs < since) return seen;
             const code = data[p + 1];
@@ -1375,10 +1394,10 @@ export function liveColumns(pricingData: PricingData | null) {
             row.model = names[(code >>> 14) & 127];
             row.sessionId = sessions[code >>> 21];
             row.inputTokens = data[p + 2];
-            row.outputTokens = data[p + 3];
+            row.outputTokens = packed ? data[p + 3] & 0xffff : data[p + 3];
             row.cacheReadTokens = data[p + 4];
             row.cacheCreationTokens = data[p + 5];
-            row.reasoningTokens = data[p + 6];
+            row.reasoningTokens = packed ? data[p + 3] >>> 16 : data[p + 6];
             row.totalTokens = row.inputTokens + row.outputTokens + row.cacheReadTokens + row.cacheCreationTokens + row.reasoningTokens;
             row.costUSD = costs[i];
             add(row);
@@ -1466,18 +1485,18 @@ export function liveColumns(pricingData: PricingData | null) {
         recent.push(row);
         return;
       }
-      if (count >= 58254 || typeof row.device !== 'string' || typeof row.source !== 'string'
+      if (count >= capacityLimit || typeof row.device !== 'string' || typeof row.source !== 'string'
         || typeof row.model !== 'string' || typeof row.sessionId !== 'string') {
         this.failed = true;
         return;
       }
       const index = count % blockSize;
       if (!index) {
-        const capacity = Math.min(blockSize, 58254 - count);
-        blocks.push({ data: new Uint32Array(capacity * 7), costs: new Float64Array(capacity) });
+        const capacity = Math.min(blockSize, capacityLimit - count);
+        blocks.push({ data: new Uint32Array(capacity * stride), costs: new Float64Array(capacity) });
       }
       const { data, costs } = blocks[blocks.length - 1];
-      const p = index * 7;
+      const p = index * stride;
       data[p] = latest - oldest;
       if (row.device !== priorDevice || row.source !== priorSource ||
         row.sessionId !== priorSession || row.model !== priorModel) {
@@ -1486,15 +1505,9 @@ export function liveColumns(pricingData: PricingData | null) {
       }
       // 设备、来源、模型各占 7 位，会话占高 11 位。超限的页不会发布。
       data[p + 1] = code;
-      data[p + 2] = row.inputTokens;
-      data[p + 3] = row.outputTokens;
-      data[p + 4] = row.cacheReadTokens;
-      data[p + 5] = row.cacheCreationTokens;
-      data[p + 6] = row.reasoningTokens;
       costs[index] = row.costUSD;
       this.failed = characters > 65536 || names.length > 128 || sessions.length > 2048 ||
-        latest - data[p] !== oldest || data[p + 2] !== row.inputTokens || data[p + 3] !== row.outputTokens ||
-        data[p + 4] !== row.cacheReadTokens || data[p + 5] !== row.cacheCreationTokens || data[p + 6] !== row.reasoningTokens;
+        latest - data[p] !== oldest || !storeUsage(data, p, row);
       count++;
     }
   };
