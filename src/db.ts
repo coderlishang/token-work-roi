@@ -57,16 +57,23 @@ export function openDb(dbPath = defaultDbPath) {
   const canonical = configuredClaudeRequestModel() || 'ark-auto';
   const legacyModels = ['auto', 'ark-auto'].filter(model => model !== canonical);
   // 三类旧模型共用一次检查。只取候选名，不依赖迁移标记，后续导入的旧行仍可修复。
-  // 各表先过滤并去重，避免 UNION 排序大量相同模型。
+  // 三类候选名互斥。先按名称去重，再为每个不同名称判断一次修复类型。
   const candidateSql = ['daily_usage', 'session_usage', 'token_events'].map(table => `
-    SELECT DISTINCT model, CASE WHEN model LIKE 'glm-%' THEN 'GLM' ELSE source END AS family
+    SELECT DISTINCT model
     FROM ${table}
     WHERE model LIKE 'glm-%'
        OR (source = 'Claude Code' AND lower(model) IN (${legacyModels.map(() => '?').join(', ')}))
        OR (source = 'DoubaoWork' AND (model LIKE 'model-id-%' OR model = 'unknown'))
   `);
-  const candidates = db.prepare(`${candidateSql.join(' UNION ')} ORDER BY model`)
-    .all(...candidateSql.flatMap(() => legacyModels));
+  const candidates = db.prepare(`
+    SELECT model, CASE
+      WHEN model LIKE 'glm-%' THEN 'GLM'
+      WHEN lower(model) IN (${legacyModels.map(() => '?').join(', ')}) THEN 'Claude Code'
+      ELSE 'DoubaoWork'
+    END AS family
+    FROM (${candidateSql.join(' UNION ')})
+    ORDER BY model
+  `).all(...legacyModels, ...candidateSql.flatMap(() => legacyModels));
   repairModelNames(db, dbPath, candidates.filter(row => row.family === 'GLM'));
   repairArkAutoModelNames(db, dbPath, canonical, legacyModels, candidates.some(row => row.family === 'Claude Code'));
   repairDoubaoWorkModelNames(db, dbPath, candidates.filter(row => row.family === 'DoubaoWork').map(row => row.model));

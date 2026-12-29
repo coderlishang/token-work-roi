@@ -486,3 +486,26 @@ test('startup finds legacy aliases present in only one usage table', () => {
     }
   });
 });
+
+test('启动时按名称去重仍区分旧模型所属来源和大小写', () => {
+  withDb((db, dbPath) => {
+    const add = db.prepare(`INSERT INTO token_events
+      (event_id, device, source, session_id, timestamp, model, input_tokens)
+      VALUES (?, 'dev', ?, ?, '2026-10-19T14:00:00Z', ?, 23)`);
+    add.run('a', 'Claude Code', 'first', 'AuTo');
+    add.run('b', 'Other', 'second', 'AuTo');
+    add.run('c', 'DoubaoWork', 'third', 'model-id-11');
+    add.run('d', 'Other', 'fourth', 'model-id-11');
+    add.run('e', 'Claude Code', 'fifth', 'GLM-5-3');
+    add.run('f', 'DoubaoWork', 'sixth', 'GLM-5-3');
+    const reopened = openDb(dbPath);
+    try {
+      const rows = reopened.prepare('SELECT model, input_tokens FROM token_events ORDER BY event_id').all();
+      assert.equal(rows.length, 6);
+      assert.ok(rows.every(row => row.input_tokens === 23));
+      assert.notEqual(rows[0].model, 'AuTo');
+      assert.deepEqual(rows.slice(1).map(row => row.model),
+        ['AuTo', 'doubao-seed-2.1-lite', 'model-id-11', 'glm-5.3', 'glm-5.3']);
+    } finally { reopened.close(); }
+  });
+});
