@@ -347,6 +347,10 @@ async function handleApi(req, url, res) {
       const tokenEvents = listTokenEvents(db, { limit: 1000 });
       const summary = batch.summary ??= usageSummary();
       const tokenEventTotals = summary.eventRows;
+      // 看板和实时均按采集时间、数值主键倒序取首行，只在同一快照中复用行号。
+      if (lastUsageSummary?.summary === summary) {
+        lastUsageSummary.runId = rawRuns.length ? String(rawRuns[0].id) : null;
+      }
       const runtime = runtimeMetadata(summary, rawRuns[0] ?? null);
       const sourceHealthRows = sourceHealth(collectors, summary);
       return {
@@ -705,7 +709,8 @@ async function handleApi(req, url, res) {
       const page = !cached ? firstPage(null) : since >= cached.since ? null
         : overflow ? { before: cached.since, rows: [] } : livePage(since, cached.since, slice);
       // 行对象被回收后仍可复用同一快照的采集行号。时间并列时按数值主键倒序。
-      const known = lastLiveRead?.revision === revision ? lastLiveRead
+      const known = lastUsageSummary?.revision === revision && lastUsageSummary.runId !== undefined ? lastUsageSummary
+        : lastLiveRead?.revision === revision ? lastLiveRead
         : largeLiveRead?.revision === revision ? largeLiveRead : null;
       const runId = known && known.runId !== undefined ? known.runId : (one(`
         SELECT CAST(id AS TEXT) AS id FROM collection_runs
@@ -1746,6 +1751,7 @@ let lastUsageSummary: {
   revision: string;
   eventRows: UsageSummary['eventRows'];
   summary: UsageSummary | null;
+  runId?: string | null;
 } | null = null;
 
 function usageSummary() {

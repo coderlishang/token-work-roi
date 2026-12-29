@@ -1177,3 +1177,41 @@ test('共享汇总期间仍能识别采集目录出现和消失', async () => {
     await removeTempDir(dir);
   }
 });
+
+test('实时首读复用同版看板的采集行号，跨连接提交后重新按时间查找', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'token-work-run-order-'));
+  const dbPath = join(dir, 'usage.sqlite');
+  const db = openDb(dbPath);
+  const hook = join(dir, 'scan.mjs');
+  const trace = join(dir, 'scans');
+  writeFileSync(trace, '');
+  writeFileSync(hook, `
+    import { appendFileSync } from 'node:fs';
+    import { DatabaseSync } from 'node:sqlite';
+    const prepare = DatabaseSync.prototype.prepare;
+    DatabaseSync.prototype.prepare = function(sql, ...args) {
+      if (sql.includes('CAST(id AS TEXT)') && sql.includes('collection_runs')) appendFileSync(process.env.TRACE, 's');
+      return prepare.call(this, sql, ...args);
+    };
+  `);
+  const server = startTestServer({ dbPath, env: { TRACE: trace, NODE_OPTIONS: '--import=' + pathToFileURL(hook).href } });
+  try {
+    const port = await waitForTestServer(server, { path: '/api/source-health' });
+    const live = async () => (await getJson(port, '/api/live?windowMinutes=15')).latestRun;
+    await getJson(port, '/api/data');
+    assert.equal(await live(), null);
+    db.exec(`INSERT INTO collection_runs(id,device,source,status,message,collected_at) VALUES
+      (9,'dev','src','ok','nine','2026-12-20'), (10,'dev','src','ok','ten','2026-12-20'),
+      (11,'dev','src','ok','older','2026-12-19')`);
+    await getJson(port, '/api/data');
+    assert.equal((await live()).message, 'ten');
+    assert.equal(readFileSync(trace, 'utf8'), '');
+    db.exec('DELETE FROM collection_runs WHERE id=10');
+    assert.equal((await live()).message, 'nine');
+    assert.equal(readFileSync(trace, 'utf8'), 's');
+  } finally {
+    await stopTestServer(server.child);
+    db.close();
+    await removeTempDir(dir);
+  }
+});
