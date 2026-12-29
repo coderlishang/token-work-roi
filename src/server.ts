@@ -12,6 +12,7 @@ import {
   officialPricingMetadata,
   resolveOfficialPricing
 } from './pricing.ts';
+import { runChanges } from './run-changes.ts';
 import { providerFromSource } from './provider.ts';
 import { localDateFromTimestamp } from './collectors/utils.ts';
 import {
@@ -2439,7 +2440,16 @@ function priceSession(row, rules, pricingData, trustOnly = false) {
 
 let pendingEvents: Promise<void> | null = null;
 
-// 所有入口共享一次冷读。只发布带版本的事件小计，其余表仍在各请求的读事务内取数并校验版本。
+// 所有入口共享一次冷读。变更范围和小计都必须对应同一个数据库版本。
+const previousEvents = runChanges(db);
+type EventPart = {
+  device: string;
+  source: string;
+  after: string;
+  end: unknown;
+  part: Record<string, unknown>;
+};
+let eventParts: { revision: string; parts: EventPart[] } | undefined;
 function prepareEventSummary() {
   if (activeCollection) requestedDuringCollection = true;
   if (pendingEvents) return pendingEvents;
@@ -2447,6 +2457,13 @@ function prepareEventSummary() {
   if (lastUsageSummary?.revision === initial) return null;
   pendingEvents = (async () => {
     await yieldToIO();
+    const delta = previousEvents(initial, databaseRevision);
+    const previous = delta?.previous;
+    if (previous && !delta.changed && lastUsageSummary?.revision === previous) {
+      if (eventParts?.revision === previous) eventParts.revision = initial;
+      lastUsageSummary = { revision: initial, eventRows: lastUsageSummary.eventRows, summary: null };
+      return;
+    }
     // 分两级定位下一个键，避免每次从设备起点扫描已处理的来源。
     const keys = 'SELECT device, source, session_id, instr(device, char(0)) OR instr(source, char(0)) AS invalid FROM token_events';
     const nextDevice = db.prepare(`${keys} WHERE device > ? ORDER BY device, source, session_id LIMIT 1`);
@@ -2482,6 +2499,9 @@ function prepareEventSummary() {
         }
       }
       if (lastUsageSummary?.revision === version) return;
+      const parts: EventPart[] = [];
+      let keySize = 0;
+      const reuse = version === initial && delta?.changed && eventParts?.revision === previous ? eventParts.parts : null;
       const totals = new Map<string, { source: string; count: number; totalTokens: number; latestEventAt: string }>();
       // 时间索引首行已经证明该来源的最大时间。其余来源仍逐段求 MAX。
       const newest = one('SELECT source, timestamp FROM token_events ORDER BY timestamp DESC LIMIT 1');
@@ -2506,7 +2526,13 @@ function prepareEventSummary() {
           // 索引只定位边界，同一会话完整计入左侧。让出主线程前已关闭游标，未持有事务。
           const end = boundary.get(device, source, after)?.id;
           if (end !== undefined && (typeof end !== 'string' || compare(end, after) <= 0)) return;
-          const part = end ? slice.get(device, source, after, end) : tail.get(device, source, after);
+          const saved = reuse?.[parts.length];
+          const clean = saved && saved.device === device && saved.source === source && saved.after === after
+            && saved.end === end && !delta.changed.some(r => r.device === device && r.source === source
+              && compare(String(r.session_id), after) > 0 && (!end || compare(String(r.session_id), String(end)) <= 0));
+          const part = clean ? saved.part : end ? slice.get(device, source, after, end) : tail.get(device, source, after);
+          keySize += device.length + source.length + after.length + String(end ?? '').length;
+          if (parts.length < 256 && keySize <= 65536) parts.push({ device, source, after, end, part });
           if (part.count) {
             row.count += Number(part.count);
             row.totalTokens += Number(part.totalTokens);
@@ -2527,7 +2553,10 @@ function prepareEventSummary() {
       }
       if (version !== databaseRevision()) continue;
       const eventRows = [...totals.values()].sort((a, b) => compare(a.source, b.source));
-      lastUsageSummary = { revision: version, eventRows, summary: null };
+      eventParts = parts.length < 256 && keySize <= 65536 ? { revision: version, parts } : undefined;
+      // 单个事件叶页是唯一改动，前一版已通过容量检查的其他三组结果仍然有效。
+      const unchanged = reuse && lastUsageSummary?.revision === previous ? lastUsageSummary.summary : null;
+      lastUsageSummary = { revision: version, eventRows, summary: unchanged ? { ...unchanged, eventRows } : null };
       return;
     }
   })().finally(() => { pendingEvents = null; });

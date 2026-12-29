@@ -289,3 +289,9 @@ The dashboard row buffer and the latest sanitized trust JSON share a 4 MiB byte 
 **Cross-connection commits and event time.** A revision change still requires an independent count and five-bucket sum over all events. Each sliced attempt reads the newest event from the time index. Its timestamp is the maximum across all devices for that source. Other sources still compute their own maxima. Corrections, deletion, rollback and ties do not depend on insertion order.
 
 **Large WorkBuddy rows.** Project JSONL rows between 2 and 8 KiB inclusive use a byte search for rawUsage. Longer rows and search misses go directly through the single-byte JSON check. Multibyte UTF-8 sequences cannot introduce ASCII quotes, backslashes or control characters. Marker hits, potential usage, null and invalid rows retain the original UTF-8 handling and error accounting. Fragments are joined before inspection. Event values always come from the UTF-8 path.
+
+### 跨连接历史复核
+
+服务在同一代非空 WAL 内核对已提交帧、连接变更计数和读前读后版本。仅采集记录表叶页改变时保留事件小计。单个事件叶页更正且时间与会话索引未变时，按页内行号向 SQLite 复查会话，只重算命中的历史分片，并复用同版未变的日表、会话和采集汇总。只缓存最近一版少于 256 个分片，边界字符串合计最多 65536 个字符。
+
+未识别写入、日志重置、多页事件修改、非 4096 字节页或缺少 dbstat、NOOP 支持时仍完整复核。无需额外写入或进程通信。
