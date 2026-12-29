@@ -1833,3 +1833,11 @@ test('实时列在时间索引被移除后仍按时间倒序读取乱序事件',
     await removeTempDir(dir);
   }
 });
+
+test('实时告警按美式整数分组保留舍入和大数显示', () => {
+  for (const rate of [9, 999, 999.5, 1001, 999999, 1000000, 1234567890, Number.MAX_SAFE_INTEGER, 1e21]) {
+    const warnings = buildLiveGuardrails({ totals: { burnRateTokensPerHour: rate } }, { tokenBudgetPerHour: 1 });
+    const warning = warnings.find(row => row.type === 'high-burn-rate');
+    assert.equal(warning.evidence, Math.round(rate).toLocaleString('en-US') + ' tokens/hour > 1 tokens/hour');
+  }
+});

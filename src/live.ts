@@ -1019,7 +1019,17 @@ function modelMatchesGroup(model, modelGroup, pricingData) {
 }
 
 function formatInt(value) {
-  return Math.round(Number(value || 0)).toLocaleString('en-US');
+  const count = Math.round(Number(value || 0));
+  // 常规用量只需每三位加逗号，避免首个实时请求初始化区域格式器。
+  if (!Number.isSafeInteger(count) || count < 0 || Object.is(count, -0)) return count.toLocaleString('en-US');
+  const digits = String(count);
+  let end = digits.length;
+  let suffix = '';
+  while (end > 3) {
+    suffix = ',' + digits.slice(end - 3, end) + suffix;
+    end -= 3;
+  }
+  return digits.slice(0, end) + suffix;
 }
 
 let bucketLabelFormatter: Intl.DateTimeFormat | undefined;
