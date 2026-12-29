@@ -958,7 +958,7 @@ test('health follows the newest event across sources, devices, ties and rollback
   }
 });
 
-test('initial dashboard shares trust only when built-in pricing status agrees', async () => {
+test('dashboard shares trust across revisions only when built-in pricing status agrees', async () => {
   for (const changed of [false, true]) {
     const dir = mkdtempSync(join(tmpdir(), 'token-work-trust-seed-'));
     const dbPath = join(dir, 'usage.sqlite');
@@ -993,6 +993,15 @@ test('initial dashboard shares trust only when built-in pricing status agrees', 
       try { writer.exec('UPDATE token_events SET input_tokens=777'); }
       finally { writer.close(); }
       assert.equal((await getJson(port, '/api/local-trust')).localTrust.reconciliation.eventTotalTokens, 817);
+      const nextWriter = openDb(dbPath);
+      try { nextWriter.exec('UPDATE token_events SET input_tokens=888'); }
+      finally { nextWriter.close(); }
+      const next = await getJson(port, '/api/data');
+      const afterDashboard = readFileSync(trace, 'utf8');
+      const latest = await getJson(port, '/api/local-trust');
+      assert.equal(latest.localTrust.reconciliation.eventTotalTokens, 928);
+      assert.deepEqual(latest.localTrust.reconciliation, next.meta.localTrust.reconciliation);
+      assert.equal(readFileSync(trace, 'utf8'), afterDashboard + (changed ? 's' : ''));
     } finally {
       await stopTestServer(server.child);
       await removeTempDir(dir);

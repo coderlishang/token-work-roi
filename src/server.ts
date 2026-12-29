@@ -408,9 +408,10 @@ async function handleApi(req, url, res) {
       evidenceFlywheel
     });
 
-    // 首屏看板已按相同规则计算可信度。仅当每条会话与内置价目状态一致才可共享。
+    // 每版看板都已按相同规则计算可信度。仅当每条会话与内置价目状态一致才可共享。
     // 后续请求仍在独立读事务中复核版本、来源、日期和覆盖状态。
-    if (!trustRevision && pricedSessions.every(session => session.model &&
+    const trustMatches = trustRevision?.inputs === inputs && trustRevision.coverage === snapshot.coverage;
+    if (!trustMatches && pricedSessions.every(session => session.model &&
       session.pricingStatus === trustPriceStatus(session.model, providerFromSource(session.source), session.lastActivity))) {
       const json = JSON.stringify(localTrust);
       if (Buffer.byteLength(json) <= TRUST_BYTES) trustRevision = { inputs, coverage: snapshot.coverage, json };
