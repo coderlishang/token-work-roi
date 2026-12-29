@@ -64,7 +64,7 @@ import {
 } from './db.ts';
 import { loadCollectorConfig } from './collector-config.ts';
 import { detectCollectors, LIVE_COLLECT_SOURCES, scheduledCollectNodeArgs, manualCollectNodeArgs } from './collector-registry.ts';
-import { liveColumns, liveRowLimit, packedLiveRowLimit, buildLiveSnapshot, prepareLiveSessions, compactLiveWindow, appendLiveEvent, type LiveRows, priceLiveEvents } from './live.ts';
+import { liveColumns, liveTail, liveRowLimit, packedLiveRowLimit, buildLiveSnapshot, prepareLiveSessions, compactLiveWindow, appendLiveEvent, type LiveRows, priceLiveEvents } from './live.ts';
 import { getUsdCnyExchangeRate } from './exchange-rate.ts';
 import { buildSourceHealth } from './source-health.ts';
 import { buildProjectCoverage, buildReviewWorkflow } from './project-coverage.ts';
@@ -643,8 +643,16 @@ async function handleApi(req, url, res) {
     // 先等待价目，再按同一数据库版本读取实时窗口。
     const pricingData = await loadPricing(pricingCachePath);
     let columns: ReturnType<typeof liveColumns> | null = null;
+    let overflow = false;
+    let tail: ReturnType<typeof liveTail> | null = null;
+    let prefixSince: string | undefined;
+    let tailTime: Date | undefined;
     const read = (slice: boolean) => withReadSnapshot(() => {
       columns = null;
+      overflow = false;
+      tail = null;
+      prefixSince = undefined;
+      tailTime = undefined;
       const revision = databaseRevision();
       const budgetProfiles = listBudgetProfiles(db).filter(profile => profile.enabled);
       const windows = [windowMinutes, ...budgetProfiles.map(profile => Number(profile.windowMinutes))]
@@ -661,8 +669,8 @@ async function handleApi(req, url, res) {
               SELECT 1 FROM token_events WHERE timestamp >= ? ORDER BY timestamp DESC LIMIT ? OFFSET ?
             )
           `).get(since, packedLiveRowLimit - liveRowLimit + 1, liveRowLimit).n);
-          if (extra > packedLiveRowLimit - liveRowLimit) return;
-          columns = liveColumns(pricingData, extra > 0);
+          overflow = extra > packedLiveRowLimit - liveRowLimit;
+          columns = liveColumns(pricingData, !overflow && extra > 0);
           for (const row of prefix) columns.append(row);
           return columns;
         });
@@ -687,7 +695,15 @@ async function handleApi(req, url, res) {
       // 紧凑窗口已覆盖 [since, +∞)。扩大范围时只补左边的半开区间，保留原窗口供后续切换。
       const cached = largeLiveRead?.revision === revision && largeLiveRead.pricing === pricingData
         && now.getTime() >= largeLiveRead.window.latest ? largeLiveRead : null;
-      const page = cached ? (since >= cached.since ? null : livePage(since, cached.since, slice)) : firstPage(null);
+      if (cached && slice && since < cached.since && !budgetProfiles.length) {
+        // 先读小窗口再扩窗时，旧段也可能超过剩余容量。
+        overflow = !!cached.partial || !!db.prepare(`
+          SELECT 1 FROM token_events WHERE timestamp >= ? AND timestamp < ?
+          ORDER BY timestamp DESC LIMIT 1 OFFSET ?
+        `).get(since, cached.since, packedLiveRowLimit - cached.window.length);
+      }
+      const page = !cached ? firstPage(null) : since >= cached.since ? null
+        : overflow ? { before: cached.since, rows: [] } : livePage(since, cached.since, slice);
       // 行对象被回收后仍可复用同一快照的采集行号。时间并列时按数值主键倒序。
       const known = lastLiveRead?.revision === revision ? lastLiveRead
         : largeLiveRead?.revision === revision ? largeLiveRead : null;
@@ -717,6 +733,13 @@ async function handleApi(req, url, res) {
       };
       return { data, budgetProfiles, fresh: true as const, revision, since, page };
     });
+    const liveOptions = () => ({
+      windowMinutes, pricingData, collectionState,
+      latestCollectionRunAt: collectionState.finishedAt || snapshot.data.runs[0]?.collectedAt || null,
+      refreshIntervalSeconds: schedule.intervalSeconds,
+      autoCollectEnabled: schedule.enabled,
+      demoMode: demoModeEnabled()
+    });
     let snapshot = read(true);
     // 让出前已关闭游标和读事务。版本变化则丢弃旧页，在同一短生命周期快照内重读一次。
     // 行模式首万条保留全部字段，供弱缓存和并列时间戳回退使用。
@@ -736,8 +759,19 @@ async function handleApi(req, url, res) {
       try {
         while (snapshot.page?.before && !columns?.failed) {
           await yieldToIO();
+          // 超限时在完整时间组之后封存前缀。后续请求只从未缓存的半开区间继续。
+          if (overflow && !tail && (snapshot.packed || columns?.window.length >= 32768)) {
+            tailTime = new Date();
+            prefixSince = snapshot.page.before;
+            const packedPrefix = snapshot.packed ?? { window: columns.window, since: Date.parse(snapshot.since) };
+            if (packedPrefix.window.latest > tailTime.getTime()) {
+              snapshot = read(false);
+              break;
+            }
+            tail = liveTail({ ...snapshot.data, ...liveOptions(), normalizedEvents: [], packedPrefix, now: tailTime });
+          }
           const next = withReadSnapshot(() => databaseRevision() === snapshot.revision
-            ? livePage(snapshot.since, snapshot.page.before, true, snapshot.page.rows, totalsOnly, () => columns, true) : null);
+            ? livePage(snapshot.since, snapshot.page.before, true, snapshot.page.rows, totalsOnly, () => tail ?? columns, true) : null);
           if (!next) {
             totalsOnly = false;
             snapshot = read(false);
@@ -752,6 +786,7 @@ async function handleApi(req, url, res) {
     // 大窗口末页已关闭读事务，先让等待中的套接字进来。
     if (columns || snapshot.page?.rows.length > 10_000) await yieldToIO();
     // 让出期间时钟也可能回拨。尾部不含明细，不能跳过未来事件后再取前 25 条。
+    if (tailTime && Date.now() < tailTime.getTime()) snapshot = read(false);
     const columnTime = columns ? new Date() : undefined;
     if (columns && (columns.failed || columns.latest > columnTime.getTime())) snapshot = read(false);
     // 分页期间窗口可能滑过第 25 条，或系统时钟回拨。与生成响应使用同一个时刻。
@@ -779,15 +814,9 @@ async function handleApi(req, url, res) {
       const priced = priceLiveEvents(snapshot.page.rows, pricingData);
       if (!snapshot.fresh && !snapshot.packed) rows = rows.concat(priced);
     }
-    sendJson(res, buildLiveSnapshot({
-      ...data, normalizedEvents: rows, packedPrefix, budgetProfiles, now: columns ? columnTime : snapshot.now ?? responseTime,
-      windowMinutes,
-      latestCollectionRunAt: collectionState.finishedAt || data.runs[0]?.collectedAt || null,
-      collectionState,
-      refreshIntervalSeconds: schedule.intervalSeconds,
-      autoCollectEnabled: schedule.enabled,
-      demoMode: demoModeEnabled(),
-      pricingData
+    sendJson(res, tail ? tail.finish() : buildLiveSnapshot({
+      ...data, ...liveOptions(), normalizedEvents: rows, packedPrefix, budgetProfiles,
+      now: columns ? columnTime : snapshot.now ?? responseTime
     }));
     // 先写出实时响应，再为下一次读取保存数据。中间不让出事件循环。
     if (snapshot.page) {
@@ -796,7 +825,7 @@ async function handleApi(req, url, res) {
       if (prefix && (rows.length <= 10_000 || prefix.since > prefix.window.oldest)) return;
       const window = columns?.window ?? verified ?? compactLiveWindow(rows, prefix?.window);
       if (window) {
-        largeLiveRead = { revision: snapshot.revision, pricing: pricingData, since: snapshot.since, window, runId: data.runId,
+        largeLiveRead = { revision: snapshot.revision, pricing: pricingData, since: prefixSince ?? snapshot.since, partial: !!prefixSince, window, runId: data.runId,
           metadata: new WeakRef({ preparedSessions: data.preparedSessions, runs: data.runs, latestEventAt: data.latestEventAt }) };
         lastLiveRead = null;
       } else if (snapshot.fresh) {
@@ -1644,6 +1673,7 @@ let largeLiveRead: {
   revision: string;
   pricing: Awaited<ReturnType<typeof loadPricing>>;
   since: string;
+  partial?: boolean;
   window: ReturnType<typeof compactLiveWindow>;
 } | null = null;
 
@@ -1663,7 +1693,8 @@ let lastLiveRead: {
 } | null = null;
 
 // 查询在页内同步完成。直接传列，避免为每条事件分配列数组和迭代结果。
-let liveSink: ReturnType<typeof liveColumns> | null = null;
+type LiveSink = Pick<ReturnType<typeof liveColumns>, 'push' | 'detailReady'>;
+let liveSink: LiveSink | null = null;
 let liveTarget: LiveRows | null = null;
 db.function('token_work_live_event', { directOnly: true },
   (id, device, source, session, time, model, input, output, read, write, reasoning, tool, extension) => {
@@ -2631,7 +2662,7 @@ function prepareEventSummary() {
 }
 
 // 时间索引定位切点。相同时间戳一次读完，后一页排除整个切点，保持原 SQL 的并列顺序。
-function livePage(since: string, before: string | null, slice: boolean, rows?: LiveRows, totalsOnly = false, sink?: () => ReturnType<typeof liveColumns> | void, continuing = false) {
+function livePage(since: string, before: string | null, slice: boolean, rows?: LiveRows, totalsOnly = false, sink?: () => LiveSink | void, continuing = false) {
   let cut: string | null = null;
   if (slice) {
     const edge = db.prepare(`

@@ -62,7 +62,12 @@ interface BuildLiveSnapshotInput {
   pricingData?: PricingData | null;
 }
 
-export function buildLiveSnapshot({
+export function buildLiveSnapshot(input: BuildLiveSnapshotInput = {}) {
+  return beginLiveSnapshot(input).finish();
+}
+
+// 超过缓存容量后，逐页向同一组累加器追加事件，保留查询顺序和浮点加法顺序。
+function beginLiveSnapshot({
   sessions = [],
   preparedSessions,
   tokenEvents = [],
@@ -110,91 +115,96 @@ export function buildLiveSnapshot({
     pulse.add(row);
     advice.add(row, isEvent);
   };
+  let tokenEventCount = 0;
   const addEvent = row => {
+    tokenEventCount++;
     if (row.timestampMs >= sinceMs && row.timestampMs <= nowMs) {
       if (requestCount < 25) recentEvents.push(stripRuntimeFields(row));
       add(row, true);
     }
   };
-  const prefixCount = packedPrefix?.window.visit(packedPrefix.since, addEvent) ?? 0;
+  packedPrefix?.window.visit(packedPrefix.since, addEvent);
   for (const row of normalizedEvents) addEvent(row);
-  const eventCount = requestCount;
-  const tokenEventCount = normalizedEvents.length + prefixCount;
-  // 已有事件历史时，空窗口不得退回到累计会话用量。
-  const hasEventHistory = tokenEventCount > 0 || dateMs(latestEventAt) > 0;
-  if (!hasEventHistory) for (const row of recentSessions) add(row, false);
-  const sourceRows = sources.finish();
-  const modelRows = models.finish()
-    .filter(row => row.key !== '<synthetic>' && number(row.totalTokens) > 0);
-  const activeSessions = recentSessions
-    .filter(session => session.model !== '<synthetic>')
-    .sort((a, b) => b.lastActivityMs - a.lastActivityMs)
-    .slice(0, 12)
-    .map(session => ({
-      device: session.device,
-      source: session.source,
-      sessionId: session.sessionId,
-      model: session.model,
-      projectPath: session.projectPath,
-      lastActivity: session.lastActivity,
-      totalTokens: session.totalTokens,
-      costUSD: session.costUSD
-    }));
+  return { addEvent, finish };
 
-  const cacheDenominator = totals.inputTokens + totals.cacheReadTokens + totals.cacheCreationTokens;
+  function finish() {
+    const eventCount = requestCount;
+    // 已有事件历史时，空窗口不得退回到累计会话用量。
+    const hasEventHistory = tokenEventCount > 0 || dateMs(latestEventAt) > 0;
+    if (!hasEventHistory) for (const row of recentSessions) add(row, false);
+    const sourceRows = sources.finish();
+    const modelRows = models.finish()
+      .filter(row => row.key !== '<synthetic>' && number(row.totalTokens) > 0);
+    const activeSessions = recentSessions
+      .filter(session => session.model !== '<synthetic>')
+      .sort((a, b) => b.lastActivityMs - a.lastActivityMs)
+      .slice(0, 12)
+      .map(session => ({
+        device: session.device,
+        source: session.source,
+        sessionId: session.sessionId,
+        model: session.model,
+        projectPath: session.projectPath,
+        lastActivity: session.lastActivity,
+        totalTokens: session.totalTokens,
+        costUSD: session.costUSD
+      }));
 
-  const budgetWindows = buildBudgetWindows({
-    rows: hasEventHistory ? normalizedEvents : normalizedSessions,
-    budgetProfiles,
-    nowMs,
-    pricingData
-  });
+    const cacheDenominator = totals.inputTokens + totals.cacheReadTokens + totals.cacheCreationTokens;
 
-  const snapshot = {
-    generatedAt: new Date(nowMs).toISOString(),
-    windowMinutes,
-    status: activeSessions.length || recentEvents.length ? 'active' : 'idle',
-    demoMode: Boolean(demoMode),
-    autoCollectEnabled: Boolean(autoCollectEnabled),
-    latestEventAt,
-    latestCollectionRunAt,
-    refreshIntervalSeconds,
-    collectionState: sanitizeCollectionState(collectionState),
-    totals: {
-      ...totals,
-      requestCount,
-      burnRateTokensPerHour: Math.round((totals.totalTokens / windowMinutes) * 60),
-      cacheHitRate: cacheDenominator ? (totals.cacheReadTokens / cacheDenominator) * 100 : 0
-    },
-    pulse: pulse.finish(requestCount),
-    adviceContext: advice.finish(eventCount > 0),
-    activeSessions,
-    bySource: sourceRows,
-    byModel: modelRows,
-    budgetWindows,
-    recentEvents,
-    latestRun: runs[0] || null
-  };
-  const freshness = buildLiveDataFreshness({
-    nowMs,
-    recentTokenTotal: totals.totalTokens,
-    recentEventCount: eventCount,
-    tokenEventCount,
-    latestEventAt,
-    latestCollectionRunAt,
-    collectionState,
-    refreshIntervalSeconds,
-    demoMode
-  });
-  const guardrails = liveGuardrailConfig(guardrailConfig);
-  const warnings = buildLiveGuardrails(snapshot, guardrails, pricingData);
-  const { adviceContext: _adviceContext, ...publicSnapshot } = snapshot;
-  return {
-    ...publicSnapshot,
-    ...freshness,
-    guardrails,
-    warnings
-  };
+    const budgetWindows = buildBudgetWindows({
+      rows: hasEventHistory ? normalizedEvents : normalizedSessions,
+      budgetProfiles,
+      nowMs,
+      pricingData
+    });
+
+    const snapshot = {
+      generatedAt: new Date(nowMs).toISOString(),
+      windowMinutes,
+      status: activeSessions.length || recentEvents.length ? 'active' : 'idle',
+      demoMode: Boolean(demoMode),
+      autoCollectEnabled: Boolean(autoCollectEnabled),
+      latestEventAt,
+      latestCollectionRunAt,
+      refreshIntervalSeconds,
+      collectionState: sanitizeCollectionState(collectionState),
+      totals: {
+        ...totals,
+        requestCount,
+        burnRateTokensPerHour: Math.round((totals.totalTokens / windowMinutes) * 60),
+        cacheHitRate: cacheDenominator ? (totals.cacheReadTokens / cacheDenominator) * 100 : 0
+      },
+      pulse: pulse.finish(requestCount),
+      adviceContext: advice.finish(eventCount > 0),
+      activeSessions,
+      bySource: sourceRows,
+      byModel: modelRows,
+      budgetWindows,
+      recentEvents,
+      latestRun: runs[0] || null
+    };
+    const freshness = buildLiveDataFreshness({
+      nowMs,
+      recentTokenTotal: totals.totalTokens,
+      recentEventCount: eventCount,
+      tokenEventCount,
+      latestEventAt,
+      latestCollectionRunAt,
+      collectionState,
+      refreshIntervalSeconds,
+      demoMode
+    });
+    const guardrails = liveGuardrailConfig(guardrailConfig);
+    const warnings = buildLiveGuardrails(snapshot, guardrails, pricingData);
+    const { adviceContext: _adviceContext, ...publicSnapshot } = snapshot;
+    return {
+      ...publicSnapshot,
+      ...freshness,
+      guardrails,
+      warnings
+    };
+  }
 }
 
 export function buildLiveDataFreshness({
@@ -1516,4 +1526,22 @@ export function liveColumns(pricingData: PricingData | null, packed = false) {
 export function prepareLiveSessions(sessions: InputRecord[], pricingData: PricingData | null) {
   return sessions.map(session => normalizeSession(session, pricingData))
     .filter(row => row.model !== '<synthetic>' || row.totalTokens > 0);
+}
+
+
+// 前缀已保留完整明细。尾页不保存行对象，预算请求仍需完整事件列表。
+export function liveTail(input: BuildLiveSnapshotInput) {
+  const snapshot = beginLiveSnapshot(input);
+  const price = livePricer(input.pricingData ?? null);
+  return {
+    detailReady: true,
+    finish: snapshot.finish,
+    push(_id, device, source, session, time, model, tokens, output, read, write, reasoning) {
+      const row = liveEvent(null, device, source, session, time || null, model || 'unknown',
+        number(tokens), number(output), number(read), number(write), number(reasoning), null, null, 0);
+      if (row.model === '<synthetic>' && !row.totalTokens) return;
+      price(row);
+      snapshot.addEvent(row);
+    }
+  };
 }

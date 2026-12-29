@@ -1742,3 +1742,43 @@ test('紧凑列在 2 MiB 边界保留高位推理用量，初读和更正都拒�
   }
   assert.equal(overflow.failed, true);
 });
+
+test('超容量窗口逐页汇总，在缩窗、扩窗和外部提交后保留全部用量', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'token-work-live-overflow-'));
+  const dbPath = join(dir, 'usage.sqlite');
+  const db = openDb(dbPath);
+  const now = Date.now();
+  const add = db.prepare(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 5000)
+    INSERT INTO token_events(event_id,device,source,session_id,timestamp,model,input_tokens,output_tokens,
+      cache_read_tokens,cache_creation_tokens,reasoning_tokens,tool_category,file_extension)
+    SELECT ? || i,'dev','Codex CLI','s',?,'gpt-5.3-codex',1,2,3,4,5,'edit','ts' FROM n`);
+  for (let i = 1; i <= 20; i++) add.run(i + '-', new Date(now - i * 3600000).toISOString());
+  // 三小时窗口超过行模式字典上限，扩窗时可能带有一万条弱缓存前缀。
+  db.exec("UPDATE token_events SET session_id = event_id WHERE rowid BETWEEN 10001 AND 11100");
+  const server = startTestServer({ dbPath });
+  try {
+    const port = await waitForTestServer(server, { path: '/api/source-health' });
+    const check = async (hours: number, extra: number) => {
+      const res = await fetch(`http://127.0.0.1:${port}/api/live?windowMinutes=${hours * 60 + 30}`);
+      assert.equal(res.status, 200);
+      const data = await res.json();
+      assert.equal(data.totals.requestCount, hours * 5000);
+      assert.equal(data.totals.totalTokens, hours * 75000 + extra);
+      assert.equal(data.bySource[0].totalTokens, data.totals.totalTokens);
+      assert.equal(data.byModel[0].totalTokens, data.totals.totalTokens);
+      assert.equal(data.recentEvents.length, 25);
+      assert.ok(data.recentEvents.every(row => row.eventId.startsWith('1-') && row.fileExtension === 'ts'));
+    };
+    for (const hours of [3, 20, 20, 2, 15, 20]) await check(hours, 0);
+    db.exec("UPDATE token_events SET input_tokens=99 WHERE event_id='19-1'");
+    await check(20, 98);
+    await check(15, 0);
+    db.exec("UPDATE token_events SET input_tokens=51 WHERE event_id='2-5'");
+    await check(20, 148);
+    await check(2, 50);
+  } finally {
+    await stopTestServer(server.child);
+    db.close();
+    await removeTempDir(dir);
+  }
+});
