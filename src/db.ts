@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:f
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { configuredClaudeRequestModel } from './claude-settings.ts';
-import { DOUBAOWORK_MODEL } from './collectors/doubaowork.ts';
+import { DOUBAOWORK_MODEL } from './model-name.ts';
 import { canonicalModelName, localDateFromTimestamp } from './collectors/utils.ts';
 import { calculateCost, calculateResolvedCost, resolveOfficialPricing } from './pricing.ts';
 

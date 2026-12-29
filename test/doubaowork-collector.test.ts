@@ -375,3 +375,10 @@ test('reassembles log records split across 32KiB block framing', async () => {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('采集器与历史修复共用豆包工作默认模型', async () => {
+  const { DOUBAOWORK_MODEL } = await import('../src/model-name.ts');
+  const collector = await import('../src/collectors/doubaowork.ts');
+  assert.equal(collector.DOUBAOWORK_MODEL, DOUBAOWORK_MODEL);
+  assert.equal(DOUBAOWORK_MODEL, 'doubao-seed-2.1-lite');
+});

@@ -4,3 +4,6 @@ export function canonicalModelName(model: string) {
     ? model.toLowerCase().replace(/^(glm-\d+)[.-](\d+)(?=-|$)/, '$1.$2')
     : model;
 }
+
+// 取不到 model_item_key 时按此模型归属(用户确认该来源一直只用它),换模型时同步修改。
+export const DOUBAOWORK_MODEL = 'doubao-seed-2.1-lite';

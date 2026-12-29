@@ -22,13 +22,13 @@ import { createHash } from 'node:crypto';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { configuredPaths } from '../collector-config.ts';
+import { DOUBAOWORK_MODEL } from '../model-name.ts';
 import { calculateCost } from '../pricing.ts';
 import { localDateFromTimestamp, normalizeModelForGrouping } from './utils.ts';
 
 export const CLIENT_KEY = 'doubaowork';
 export const SOURCE_LABEL = 'DoubaoWork';
-// 取不到 model_item_key 时按此模型归属(用户确认该来源一直只用它),换模型时同步修改。
-export const DOUBAOWORK_MODEL = 'doubao-seed-2.1-lite';
+export { DOUBAOWORK_MODEL };
 
 const USAGE_FIELD = 'context_window_usage';
 const CONTEXT_FIELDS = ['system_prompt', 'messages', 'skills', 'tools'];
