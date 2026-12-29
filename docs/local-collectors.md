@@ -311,3 +311,5 @@ The dashboard row buffer and the latest sanitized trust JSON share a 4 MiB byte 
 每次看板重算后，只有全部会话的定价状态与内置价目一致，才用本次结果更新单份可信度缓存。独立请求仍在读事务内核对数据库版本、日期、目录检测结果和覆盖状态。
 
 启动时仍逐表检查旧模型名。GLM、Claude Code 和 DoubaoWork 的候选名互斥，先按来源条件筛选并按模型名去重，再分类修复，后续导入的旧行也会重新检查。
+
+启动时从会话索引中只检查当前需要迁移的旧后缀，区分大小写。未指定请求模型时保留规范的 ark-auto，会话去重仍需核实对应孪生行。

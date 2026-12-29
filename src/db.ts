@@ -124,6 +124,9 @@ function repairModelNames(db, dbPath, candidates) {
 // source of truth for Claude Code aggregates.
 function repairArkAutoModelNames(db, dbPath, canonical, legacyModels, hasLegacyModel) {
   const legacySuffixes = legacyModels;
+  // 仅匹配本次待迁移的固定后缀，大小写与 endsWith 一致。
+  const suffixFilter = legacySuffixes.map(() => 'session_id GLOB ?').join(' OR ');
+  const suffixPatterns = legacySuffixes.map(suffix => `*:${suffix}`);
   const legacyModelList = legacyModels.map(() => '?').join(', ');
   // 先从会话覆盖索引中找旧后缀，再按行号读取孪生比对所需的列。
   const legacySuffixRows = db.prepare(`
@@ -132,9 +135,9 @@ function repairArkAutoModelNames(db, dbPath, canonical, legacyModels, hasLegacyM
     FROM token_events
     WHERE rowid IN (
       SELECT rowid FROM token_events
-      WHERE source = 'Claude Code' AND (session_id LIKE '%:auto' OR session_id LIKE '%:ark-auto')
+      WHERE source = 'Claude Code' AND (${suffixFilter})
     )
-  `).all().filter(row => legacySuffixes.some(suffix => row.session_id.endsWith(`:${suffix}`)));
+  `).all(...suffixPatterns).filter(row => legacySuffixes.some(suffix => row.session_id.endsWith(`:${suffix}`)));
   if (!hasLegacyModel && !legacySuffixRows.length) return;
 
   const legacySuffixOf = sessionId => sessionId.endsWith(':ark-auto') && legacySuffixes.includes('ark-auto')
@@ -155,8 +158,8 @@ function repairArkAutoModelNames(db, dbPath, canonical, legacyModels, hasLegacyM
   `);
   const legacySessions = db.prepare(`
     SELECT device, session_id FROM session_usage
-    WHERE source = 'Claude Code' AND (session_id LIKE '%:auto' OR session_id LIKE '%:ark-auto')
-  `).all().filter(row => legacySuffixes.some(suffix => row.session_id.endsWith(`:${suffix}`)));
+    WHERE source = 'Claude Code' AND (${suffixFilter})
+  `).all(...suffixPatterns).filter(row => legacySuffixes.some(suffix => row.session_id.endsWith(`:${suffix}`)));
   // 无实际变更时不备份不开事务；孪生每次实时检查，晚到孪生仍会被下次修复清理。
   const willChange = hasLegacyModel
     || legacySuffixRows.some(row => canonicalTwin.get(

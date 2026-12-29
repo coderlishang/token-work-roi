@@ -378,6 +378,13 @@ test('ark-auto legacy session dedup moves annotations/outputs/links to the canon
     db.prepare(`INSERT INTO session_usage (device, source, session_id, model, updated_at) VALUES
       ('dev1', 'Claude Code', 'sess-base:auto', 'auto', datetime('now')),
       ('dev1', 'Claude Code', 'sess-base:ark-code-latest', 'ark-code-latest', datetime('now'))`).run();
+    // 已规范的模型仍可能带旧会话后缀。仅删除有孪生行的精确匹配。
+    const add = db.prepare(`INSERT INTO token_events
+      (event_id, device, source, session_id, timestamp, model, input_tokens)
+      VALUES (?, 'dev1', 'Claude Code', ?, '2026-10-19T14:00:00Z', 'ark-code-latest', 23)`);
+    for (const suffix of ['auto', 'ark-auto', 'AUTO', 'ark-code-latest', 'auto-extra']) {
+      add.run(suffix, 'session:' + suffix);
+    }
     // 孪生行已有自己的标注：去重时保留孪生侧，不产生主键冲突
     db.prepare(`INSERT INTO session_annotations (device, source, session_id, project_alias, note) VALUES
       ('dev1', 'Claude Code', 'sess-base:auto', 'legacy-alias', 'legacy note'),
@@ -393,6 +400,8 @@ test('ark-auto legacy session dedup moves annotations/outputs/links to the canon
     for (let round = 0; round < 3; round++) {
       db = openDb(dbPath);
       try {
+        assert.deepEqual(db.prepare('SELECT event_id FROM token_events ORDER BY event_id').all().map(r => r.event_id),
+          ['AUTO', 'ark-code-latest', 'auto-extra']);
         assert.deepEqual(db.prepare(`SELECT session_id FROM session_usage WHERE device='dev1'`).all().map(row => row.session_id),
           ['sess-base:ark-code-latest']);
         assert.deepEqual(db.prepare(`SELECT session_id, project_alias, note FROM session_annotations WHERE device='dev1'`).all().map(row => ({ ...row })),
