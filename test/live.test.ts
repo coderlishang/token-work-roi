@@ -1435,7 +1435,7 @@ test('live pages keep all details after clock rollback and a correction beyond t
     const prepare = DatabaseSync.prototype.prepare;
     DatabaseSync.prototype.prepare = function(sql, ...args) {
       const statement = prepare.call(this, sql, ...args);
-      if (sql.includes('SUM(token_work_live_event') && sql.includes('timestamp < ?')) {
+      if (sql.includes('token_work_live_event(') && sql.includes('timestamp < ?')) {
         const get = statement.get;
         statement.get = function(...values) {
           const result = get.apply(this, values);
@@ -1797,5 +1797,39 @@ test('北京时间日期和时间桶跨夏令时、午夜与闰日时与上海�
       assert.equal(row.label, time.format(new Date(row.start)));
       assert.equal(localDateFromTimestamp(row.start), date.format(new Date(row.start)));
     }
+  }
+});
+
+test('实时列在时间索引被移除后仍按时间倒序读取乱序事件', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'token-work-live-order-'));
+  const dbPath = join(dir, 'usage.sqlite');
+  const db = openDb(dbPath);
+  const server = startTestServer({ dbPath });
+  try {
+    const port = await waitForTestServer(server, { path: '/api/source-health' });
+    db.exec('DROP INDEX idx_token_events_time');
+    db.prepare(`
+      WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 18000)
+      INSERT INTO token_events(event_id, device, source, session_id, timestamp, input_tokens)
+      SELECT 'e'||i, 'dev', 'Codex CLI', 's',
+        strftime('%Y-%m-%dT%H:%M:%fZ', ? + i, 'unixepoch'), i FROM n
+    `).run(Math.floor(Date.now() / 1000) - 18010);
+    const read = async () => {
+      const res = await fetch('http://127.0.0.1:' + port + '/api/live?windowMinutes=8640');
+      assert.equal(res.status, 200);
+      return res.json();
+    };
+    const sorted = await read();
+    assert.equal(sorted.totals.requestCount, 18000);
+    assert.equal(sorted.recentEvents[0].eventId, 'e18000');
+    assert.equal(sorted.totals.inputTokens, 18000 * 18001 / 2);
+    db.exec('CREATE INDEX idx_token_events_time ON token_events(timestamp DESC)');
+    const indexed = await read();
+    assert.deepEqual(sorted.recentEvents, indexed.recentEvents);
+    assert.equal(indexed.totals.inputTokens, sorted.totals.inputTokens);
+  } finally {
+    await stopTestServer(server.child);
+    db.close();
+    await removeTempDir(dir);
   }
 });

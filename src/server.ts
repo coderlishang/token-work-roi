@@ -1720,10 +1720,14 @@ function liveEventRows(since: string, before?: string, rows: LiveRows = [], tota
   const usage = `device, source, session_id, timestamp, model, input_tokens, output_tokens,
     cache_read_tokens, cache_creation_tokens, reasoning_tokens`;
   const fields = totalsOnly ? usage : `event_id, ${usage}, tool_category, file_extension`;
+  // 紧凑列逐行校验时间倒序。直接在扫描层解码，子查询只传递计数。
+  // 无索引时 SQLite 可能先求值再排序，逆序会使整页失效，回退时仍先排序再解码。
+  const checked = totalsOnly && liveSink && 'failed' in liveSink;
+  const decode = `token_work_live_event(${fields})`;
   const statement = db.prepare(`
-    SELECT SUM(token_work_live_event(${fields}))
+    SELECT SUM(${checked ? 'seen' : decode})
     FROM (
-      SELECT ${fields}
+      SELECT ${checked ? decode + ' AS seen' : fields}
       FROM token_events
       WHERE timestamp >= ? ${before ? 'AND timestamp < ?' : ''}
       ORDER BY timestamp DESC LIMIT -1
