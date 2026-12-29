@@ -491,7 +491,13 @@ async function handleApi(req, url, res) {
     if (!validateLocalRead(req, res, '来源健康接口')) return;
     // 只等待事件小计。独立快照复核当前版本，明细读取不占用健康响应的事务。
     const collectors = detectCollectors();
-    await prepareEventSummary();
+    const pending = prepareEventSummary();
+    // 同步命中时已核对数据库版本，直接使用同一份三表汇总，不跨越 await。
+    if (!pending && lastUsageSummary?.summary) {
+      sendJson(res, { sources: sourceHealth(collectors, lastUsageSummary.summary) });
+      return;
+    }
+    await pending;
     const sources = withReadSnapshot(() => sourceHealth(collectors));
     sendJson(res, { sources });
     return;

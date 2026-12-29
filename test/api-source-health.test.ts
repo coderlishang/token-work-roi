@@ -1215,3 +1215,38 @@ test('实时首读复用同版看板的采集行号，跨连接提交后重新�
     await removeTempDir(dir);
   }
 });
+
+test('健康请求命中同版汇总不重开读事务，旧事件更正后重新核对', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'token-work-health-hit-'));
+  const dbPath = join(dir, 'usage.sqlite');
+  const db = openDb(dbPath);
+  const hook = join(dir, 'reads.mjs');
+  const trace = join(dir, 'trace');
+  writeFileSync(hook, `
+    import { appendFileSync } from 'node:fs';
+    import { DatabaseSync } from 'node:sqlite';
+    const exec = DatabaseSync.prototype.exec;
+    DatabaseSync.prototype.exec = function(sql, ...args) {
+      if (sql === 'BEGIN') appendFileSync(process.env.TRACE, 'r');
+      return exec.call(this, sql, ...args);
+    };
+  `);
+  db.exec(`INSERT INTO token_events(event_id, device, source, session_id, timestamp, input_tokens)
+    VALUES ('old','box','Codex CLI','s','2023-01-01T00:00:00Z',5)`);
+  const server = startTestServer({ dbPath, env: { TRACE: trace, NODE_OPTIONS: '--import=' + pathToFileURL(hook).href } });
+  try {
+    const port = await waitForTestServer(server, { path: '/api/source-health' });
+    const read = async () => (await getJson(port, '/api/source-health')).sources.find(row => row.id === 'codex').eventTokens;
+    assert.equal(await read(), 5);
+    writeFileSync(trace, '');
+    assert.equal(await read(), 5);
+    assert.equal(readFileSync(trace, 'utf8'), '');
+    db.exec("UPDATE token_events SET input_tokens=8 WHERE event_id='old'");
+    assert.equal(await read(), 8);
+    assert.ok(readFileSync(trace, 'utf8').length > 0);
+  } finally {
+    await stopTestServer(server.child);
+    db.close();
+    await removeTempDir(dir);
+  }
+});
