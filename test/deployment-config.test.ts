@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { rmSync } from 'node:fs';
+import { copyFile, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import test from 'node:test';
@@ -138,4 +141,36 @@ test('vendored picomatch keeps the CVE-2026-112366 backport', () => {
   const started = Date.now();
   assert.equal(picomatch.isMatch('a'.repeat(60) + 'b', '+(*a)'), false);
   assert.ok(Date.now() - started < 200, 'repeated extglob must not backtrack for seconds');
+});
+
+test('Step 5 Preview refresh converts both dated tiers at the new exchange rate, including fallback', async t => {
+  const dir = await mkdtemp(resolve(tmpdir(), 'token-work-step-pricing-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  await mkdir(resolve(dir, 'src'));
+  const target = resolve(dir, 'src', 'pricing.ts');
+  await copyFile(resolve(root, 'src', 'pricing.ts'), target);
+  const fixture = resolve(dir, 'fetch.mjs');
+  await writeFile(fixture, `
+    globalThis.fetch = async url => {
+      if (url === 'https://fixture.invalid/rate') return Response.json({ rates: { CNY: Number(process.env.RATE) } });
+      if (!String(url).startsWith('https://platform.stepfun.com/')) return new Response('', { status: 503 });
+      const model = process.env.PREVIEW === 'yes' ? 'step-5-preview' : 'step-5';
+      return new Response('<tr><td><code>' + model + '</code></td><td>7</td><td>0.7</td><td>20</td></tr>');
+    };
+  `);
+  for (const [rate, preview] of [['7', 'yes'], ['6.5', 'no']]) {
+    execFileSync(process.execPath, ['--import', pathToFileURL(fixture).href,
+      resolve(root, 'src', 'update-pricing.ts')], {
+      cwd: dir,
+      env: { ...process.env, RATE: rate, PREVIEW: preview, TOKEN_WORK_EXCHANGE_RATE_URL: 'https://fixture.invalid/rate' }
+    });
+    const cache = JSON.parse(await readFile(resolve(dir, 'data', 'official-pricing.json'), 'utf8'));
+    const row = cache.models.find(item => item.model === 'step-5-preview');
+    assert.equal(row.pricingFetchStatus, preview === 'yes' ? 'official-page' : 'cached-official-cny');
+    assert.equal(row.officialRatesPerMTok.exchangeRate, Number(rate));
+    assert.deepEqual(row.rateSchedule.map(item => item.from), [null, '2026-10-14']);
+    assert.deepEqual(row.rateSchedule[0].ratesPerMTok, { ...row.ratesPerMTok, cachedInput: 0.35 / Number(rate) });
+    assert.deepEqual(row.rateSchedule[1].ratesPerMTok, row.ratesPerMTok);
+    assert.ok((await readFile(target, 'utf8')).includes('rateSchedule: ' + JSON.stringify(row.rateSchedule)));
+  }
 });

@@ -171,7 +171,7 @@ const pricing = {
       ...(model.aliases || []),
       ...(fetched?.aliases || [])
     ]);
-    return fetched
+    const refreshed = fetched
       ? {
           ...model,
           ...fetched,
@@ -183,6 +183,19 @@ const pricing = {
           pricingFetchStatus: fetched.pricingFetchStatus || 'official-page'
         }
       : fallbackPricingModel(model, previous, exchangeRate, sourceStatuses.get(providerKey(model.sourceProvider || model.provider)));
+    // Step 5 Preview 两档按同次汇率折算。官网缺行时也要同步更新内置表和缓存。
+    if (pricingKey(model) === 'stepfun::step-5-preview' && refreshed.officialRatesPerMTok?.currency === 'CNY') {
+      const rates = refreshed.ratesPerMTok;
+      const rate = refreshed.officialRatesPerMTok.exchangeRate;
+      return {
+        ...refreshed,
+        rateSchedule: [
+          { from: null, ratesPerMTok: { ...rates, cachedInput: 0.35 / rate } },
+          { from: '2026-10-14', ratesPerMTok: rates }
+        ]
+      };
+    }
+    return refreshed;
   })
 };
 
