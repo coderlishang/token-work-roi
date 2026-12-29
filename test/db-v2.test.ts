@@ -518,3 +518,22 @@ test('启动时按名称去重仍区分旧模型所属来源和大小写', () =>
     } finally { reopened.close(); }
   });
 });
+
+test('跨连接补录的混合大小写旧模型只按对应来源修复', () => {
+  withDb((_db, dbPath) => {
+    const writer = new DatabaseSync(dbPath);
+    try {
+      writer.exec(`INSERT INTO token_events(event_id, device, source, session_id, timestamp, model, input_tokens)
+        VALUES ('1','dev','Claude Code','one','2026-10-01T00:00:00Z','AuTo',3),
+               ('2','dev','Custom','two','2026-10-01T00:00:00Z','AuTo',4),
+               ('3','dev','Custom','three','2026-10-01T00:00:00Z','GLM-5-3',5),
+               ('4','dev','DoubaoWork','four','2026-10-01T00:00:00Z','MODEL-ID-42',6)`);
+    } finally { writer.close(); }
+    const reopened = openDb(dbPath);
+    try {
+      const rows = reopened.prepare('SELECT model FROM token_events ORDER BY event_id').all();
+      assert.notEqual(rows[0].model, 'AuTo');
+      assert.deepEqual(rows.slice(1).map(row => row.model), ['AuTo', 'glm-5.3', 'doubao-seed-2.1-lite']);
+    } finally { reopened.close(); }
+  });
+});

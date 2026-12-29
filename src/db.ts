@@ -58,12 +58,15 @@ export function openDb(dbPath = defaultDbPath) {
   const legacyModels = ['auto', 'ark-auto'].filter(model => model !== canonical);
   // 三类旧模型共用一次检查。只取候选名，不依赖迁移标记，后续导入的旧行仍可修复。
   // 三类候选名互斥。先按名称去重，再为每个不同名称判断一次修复类型。
+  // 按来源分支，固定的 ASCII 旧名用 NOCASE 比较，不为每行创建小写副本。
   const candidateSql = ['daily_usage', 'session_usage', 'token_events'].map(table => `
     SELECT DISTINCT model
     FROM ${table}
     WHERE model LIKE 'glm-%'
-       OR (source = 'Claude Code' AND lower(model) IN (${legacyModels.map(() => '?').join(', ')}))
-       OR (source = 'DoubaoWork' AND (model LIKE 'model-id-%' OR model = 'unknown'))
+       OR CASE source
+            WHEN 'Claude Code' THEN CAST(model AS TEXT) COLLATE NOCASE IN (${legacyModels.map(() => '?').join(', ')})
+            WHEN 'DoubaoWork' THEN model LIKE 'model-id-%' OR model = 'unknown'
+          END
   `);
   const candidates = db.prepare(`
     SELECT model, CASE
