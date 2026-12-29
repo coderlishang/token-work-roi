@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, copyFileSync, appendFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, copyFileSync, appendFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -1142,6 +1142,28 @@ test('history restarts after a second connection moves usage across an already r
     assert.equal(data.meta.localTrust.reconciliation.eventTotalTokens, 24);
   } finally {
     db.close();
+    await stopTestServer(server.child);
+    await removeTempDir(dir);
+  }
+});
+
+test('共享汇总期间仍能识别采集目录出现和消失', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'token-work-detection-'));
+  const dbPath = join(dir, 'usage.sqlite');
+  const config = join(dir, 'config.json');
+  const root = join(dir, 'codex-home');
+  writeFileSync(config, JSON.stringify({ collectors: { codex: { homes: [root] } } }));
+  seedDb(dbPath);
+  const server = startTestServer({ dbPath, env: { TOKEN_WORK_CONFIG: config } });
+  try {
+    const port = await waitForTestServer(server, { path: '/api/source-health' });
+    const read = async () => (await getJson(port, '/api/source-health')).sources.find(row => row.id === 'codex');
+    assert.equal((await read()).detected, false);
+    mkdirSync(root);
+    assert.equal((await read()).detectedRootCount, 1);
+    await removeTempDir(root);
+    assert.equal((await read()).detected, false);
+  } finally {
     await stopTestServer(server.child);
     await removeTempDir(dir);
   }

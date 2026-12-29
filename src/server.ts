@@ -1758,8 +1758,18 @@ function usageSummary() {
   return summary;
 }
 
+// 汇总对象随数据库版本更换。采集器元数据来自固定注册表，目录探测仍逐次执行。
+const healthBySummary = new WeakMap<UsageSummary, WeakRef<ReturnType<typeof buildSourceHealth>>>();
+
 function sourceHealth(collectors = detectCollectors(), summary = usageSummary()) {
-  return buildSourceHealth({ collectors, ...summary });
+  const cached = healthBySummary.get(summary)?.deref();
+  if (cached?.length === collectors.length && collectors.every((item, i) =>
+    item.id === cached[i].id && item.configuredRoots.length === cached[i].configuredRootCount &&
+    item.existingRoots.length === cached[i].detectedRootCount)) return cached;
+
+  const rows = buildSourceHealth({ collectors, ...summary });
+  healthBySummary.set(summary, new WeakRef(rows));
+  return rows;
 }
 
 function runtimeMetadata(summary: UsageSummary, latestRun = one(`
