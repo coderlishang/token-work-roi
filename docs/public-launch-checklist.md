@@ -85,6 +85,7 @@ TOKEN_WORK_CAPTURE_REAL=1 node scripts/capture-real-screenshots.ts
 
 - `.github/workflows/update-pricing.yml` must run weekly at Tuesday 01:15 Asia/Shanghai (`15 17 * * 1` in UTC).
 - `npm run pricing:update` must fetch provider-owned pricing pages, write `data/official-pricing.json`, and update `src/pricing.ts` only after at least one official source succeeds.
+- After a USD/CNY change, verify both Step 5 Preview tiers in the generated cache and built-in table. The pre-2026-10-14 cache-hit price is CNY 0.35 per million tokens. Both tiers use the refreshed exchange rate, including when the StepFun preview row is missing.
 - If all official sources fail, the workflow should fail and leave the existing cache and built-in table unchanged.
 - RMB prices may be converted to internal USD cost math using the captured USD/CNY refresh rate, but README/release notes must keep the “not a provider invoice” boundary.
 

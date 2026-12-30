@@ -2,6 +2,8 @@ const PATH_PATTERN = /(?:[A-Za-z]:[\\/][^\s，。；;|]+|\/(?:Users|home|mnt|pri
 
 type InputRecord = Record<string, unknown>;
 
+export const TRUST_SAMPLE_LIMIT = 8;
+
 export function buildLocalTrust({
   runtime = null,
   coverageBridge = null,
@@ -16,7 +18,7 @@ export function buildLocalTrust({
   const dataMode = runtime?.dataMode || { id: 'unknown', label: 'Unknown', message: '当前 API 未返回数据模式。' };
   const coverageGate = runtime?.coverageGate || { status: 'not-run' };
   const counts = runtime?.counts || databaseCountsFromRows({ daily, sessions, tokenEvents, runs });
-  const reconciliation = buildReconciliation({ daily, sessions, tokenEvents: tokenEventTotals || tokenEvents });
+  const reconciliation = buildReconciliation({ daily, sessions, tokenEvents, tokenEventTotals });
   const sources = buildTrustSources({ coverageBridge, sourceHealth });
   const conclusion = buildTrustConclusion({ dataMode, coverageGate, counts, reconciliation });
   const evidence = buildCoverageToEvidenceSummary({ coverageBridge, evidenceFlywheel, sessions });
@@ -147,10 +149,13 @@ function buildTrustConclusion({ dataMode, coverageGate, counts, reconciliation }
   };
 }
 
-function buildReconciliation({ daily = [], sessions = [], tokenEvents = [] }) {
+function buildReconciliation({ daily, sessions, tokenEvents, tokenEventTotals }) {
   const dailyTotalTokens = sumTokens(daily, row => row.totalTokens);
   const sessionTotalTokens = sumTokens(sessions, row => row.totalTokens);
-  const eventTotalTokens = sumTokens(tokenEvents, eventTokens);
+  // 来源汇总可以直接提供合计。明细始终按五个桶重算，不采信明细上的冗余总数。
+  const eventTotalTokens = tokenEventTotals
+    ? sumTokens(tokenEventTotals, row => row.totalTokens ?? eventTokens(row))
+    : sumTokens(tokenEvents, eventTokens);
   const dailySessionDiffRatio = diffRatio(dailyTotalTokens, sessionTotalTokens);
   const sessionEventDiffRatio = eventTotalTokens > 0 ? diffRatio(sessionTotalTokens, eventTotalTokens) : null;
   const maxDiffRatio = Math.max(dailySessionDiffRatio, sessionEventDiffRatio ?? 0);
@@ -213,18 +218,33 @@ function buildCoverageToEvidenceSummary({ coverageBridge, evidenceFlywheel, sess
   const trustedSourceIds = new Set<string>((Array.isArray(coverageBridge?.rows) ? coverageBridge.rows : [])
     .filter(row => row.successfulCoverage)
     .flatMap(row => [normalize(row.id), normalize(row.label)]));
-  const trustedSessions = sessions.filter(session =>
-    trustedSourceIds.has(normalize(session.source))
-    || Array.from(trustedSourceIds).some(source => source && normalize(session.source).includes(source))
-  );
-  const trustedTokenTotal = sumTokens(trustedSessions, row => row.totalTokens);
-  const allTokenTotal = sumTokens(sessions, row => row.totalTokens);
+  let trustedSessionCount = 0;
+  let trustedTokenTotal = 0;
+  let allTokenTotal = 0;
+  for (const session of sessions) {
+    const tokens = Number(session.totalTokens || 0);
+    allTokenTotal += tokens;
+    const name = normalize(session.source);
+    let trusted = trustedSourceIds.has(name);
+    if (!trusted) {
+      for (const source of trustedSourceIds) {
+        if (source && name.includes(source)) {
+          trusted = true;
+          break;
+        }
+      }
+    }
+    if (trusted) {
+      trustedSessionCount++;
+      trustedTokenTotal += tokens;
+    }
+  }
   return {
     coverageSourcesWithUsage: Number(coverageBridge?.summary?.sourcesWithUsage || 0),
     successfulCoverageSources: Number(coverageBridge?.summary?.successfulCoverage || 0),
-    trustedSessionCount: trustedSessions.length,
+    trustedSessionCount,
     trustedTokenTotal,
-    untrustedSessionCount: Math.max(0, sessions.length - trustedSessions.length),
+    untrustedSessionCount: Math.max(0, sessions.length - trustedSessionCount),
     untrustedTokenTotal: Math.max(0, allTokenTotal - trustedTokenTotal),
     recognizedProjectCount: Number(evidenceFlywheel?.totals?.recognizedProjectCount || uniqueProjects(sessions)),
     directWriteCount: Number(quality.directWriteCount || 0),
@@ -233,8 +253,8 @@ function buildCoverageToEvidenceSummary({ coverageBridge, evidenceFlywheel, sess
     manualConfirmedCount: Number(quality.manualConfirmedCount || 0),
     autoHighConfidenceCount: Number(quality.autoHighConfidenceCount || 0),
     nextAction: sanitizeText(evidenceFlywheel?.nextAction || '先确认最高成本证据缺口。'),
-    conclusion: trustedSessions.length
-      ? `已有 ${trustedSessions.length} 个可信来源 session 可进入证据飞轮。`
+    conclusion: trustedSessionCount
+      ? `已有 ${trustedSessionCount} 个可信来源 session 可进入证据飞轮。`
       : '当前还没有来自可信覆盖来源的 session，先运行 coverage 或导入结构化 JSON。'
   };
 }
@@ -269,13 +289,16 @@ function buildSecuritySummary(server: InputRecord = {}) {
   };
 }
 
-function buildSampleRows({ tokenEvents = [], sessions = [], limit = 8 } = {}) {
-  const sessionByKey = new Map(sessions.map(session => [
-    sourceSessionKey(session.source, session.sessionId),
-    session
-  ]));
-  return tokenEvents.slice(0, Math.max(1, Math.min(50, Number(limit) || 8))).map(event => {
-    const session = sessionByKey.get(sourceSessionKey(event.source, event.sessionId)) || {};
+function buildSampleRows({ tokenEvents = [], sessions = [], limit = TRUST_SAMPLE_LIMIT } = {}) {
+  const samples = tokenEvents.slice(0, Math.max(1, Math.min(50, Number(limit) || TRUST_SAMPLE_LIMIT)));
+  // 事件字段齐全时无需给全库会话建索引。缺字段仍按原有顺序取最后一条匹配的会话。
+  let sessionByKey;
+  if (samples.some(event => !event.source || !event.model || !event.sessionId || !event.timestamp)) {
+    sessionByKey = new Map();
+    for (const session of sessions) sessionByKey.set(sourceSessionKey(session.source, session.sessionId), session);
+  }
+  return samples.map(event => {
+    const session = sessionByKey?.get(sourceSessionKey(event.source, event.sessionId)) || {};
     return {
       source: sanitizeText(event.source || session.source || ''),
       model: sanitizeText(event.model || session.model || session.pricingModel || ''),

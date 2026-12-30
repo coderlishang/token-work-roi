@@ -378,6 +378,13 @@ test('ark-auto legacy session dedup moves annotations/outputs/links to the canon
     db.prepare(`INSERT INTO session_usage (device, source, session_id, model, updated_at) VALUES
       ('dev1', 'Claude Code', 'sess-base:auto', 'auto', datetime('now')),
       ('dev1', 'Claude Code', 'sess-base:ark-code-latest', 'ark-code-latest', datetime('now'))`).run();
+    // 已规范的模型仍可能带旧会话后缀。仅删除有孪生行的精确匹配。
+    const add = db.prepare(`INSERT INTO token_events
+      (event_id, device, source, session_id, timestamp, model, input_tokens)
+      VALUES (?, 'dev1', 'Claude Code', ?, '2026-10-19T14:00:00Z', 'ark-code-latest', 23)`);
+    for (const suffix of ['auto', 'ark-auto', 'AUTO', 'ark-code-latest', 'auto-extra']) {
+      add.run(suffix, 'session:' + suffix);
+    }
     // 孪生行已有自己的标注：去重时保留孪生侧，不产生主键冲突
     db.prepare(`INSERT INTO session_annotations (device, source, session_id, project_alias, note) VALUES
       ('dev1', 'Claude Code', 'sess-base:auto', 'legacy-alias', 'legacy note'),
@@ -393,6 +400,8 @@ test('ark-auto legacy session dedup moves annotations/outputs/links to the canon
     for (let round = 0; round < 3; round++) {
       db = openDb(dbPath);
       try {
+        assert.deepEqual(db.prepare('SELECT event_id FROM token_events ORDER BY event_id').all().map(r => r.event_id),
+          ['AUTO', 'ark-code-latest', 'auto-extra']);
         assert.deepEqual(db.prepare(`SELECT session_id FROM session_usage WHERE device='dev1'`).all().map(row => row.session_id),
           ['sess-base:ark-code-latest']);
         assert.deepEqual(db.prepare(`SELECT session_id, project_alias, note FROM session_annotations WHERE device='dev1'`).all().map(row => ({ ...row })),
@@ -409,4 +418,122 @@ test('ark-auto legacy session dedup moves annotations/outputs/links to the canon
     resetClaudeRequestModelCache();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('reopen finds mixed legacy models imported into events after a clean open', () => {
+  withDb((db, dbPath) => {
+    const event = { device: 'dev1', sessionId: 'late', timestamp: '2026-10-19T12:00:00Z', inputTokens: 17 };
+    for (const [eventId, source] of [['g', 'DoubaoWork'], ['d', 'DoubaoWork'], ['a', 'Claude Code'], ['w', 'WorkBuddy']]) {
+      upsertTokenEvent(db, { ...event, eventId, source, model: 'placeholder' });
+    }
+    db.exec(`
+      UPDATE token_events SET model = CASE event_id
+        WHEN 'g' THEN 'GLM-5-3-FLASH' WHEN 'd' THEN 'unknown' ELSE 'auto' END
+    `);
+    for (let i = 0; i < 2; i++) {
+      const reopened = openDb(dbPath);
+      try {
+        const rows = reopened.prepare('SELECT event_id, model, input_tokens FROM token_events ORDER BY event_id').all();
+        assert.equal(rows.length, 4);
+        assert.ok(rows.every(row => row.input_tokens === 17));
+        assert.notEqual(rows[0].model, 'auto');
+        assert.deepEqual(rows.slice(1).map(row => row.model), ['doubao-seed-2.1-lite', 'glm-5.3-flash', 'auto']);
+        if (i) assert.equal(reopened.prepare('SELECT total_changes() AS n').get().n, 0);
+      } finally { reopened.close(); }
+    }
+  });
+});
+
+test('daily and session upserts rebind all values after rollback on separate connections', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'token-work-upserts-'));
+  const dbPath = join(dir, 'usage.sqlite');
+  const writer = openDb(dbPath);
+  const other = openDb(dbPath);
+  try {
+    const write = (db, inputTokens, projectPath) => {
+      const row = { device: 'a', source: 'WorkBuddy', model: 'glm-5.2', inputTokens };
+      upsertDailyBatch(db, [{ ...row, usageDate: '2026-06-01' }]);
+      upsertSession(db, { ...row, sessionId: 's', projectPath });
+    };
+    write(writer, 1, 'initial');
+    writer.exec('BEGIN');
+    write(writer, 2, 'discarded');
+    writer.exec('ROLLBACK');
+    write(other, 3, 'other');
+    write(writer, 4, null);
+    const changes = writer.prepare('SELECT total_changes() AS n');
+    const before = changes.get().n;
+    write(writer, 4, null);
+    assert.equal(changes.get().n, before);
+    assert.equal(other.prepare('SELECT total_tokens AS n FROM daily_usage').get().n, 4);
+    assert.deepEqual({ ...other.prepare('SELECT total_tokens, project_path FROM session_usage').get() },
+      { total_tokens: 4, project_path: 'other' });
+  } finally {
+    other.close();
+    writer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('startup finds legacy aliases present in only one usage table', () => {
+  withDb((db, dbPath) => {
+    db.exec(`
+      INSERT INTO daily_usage(device,source,usage_date,model,input_tokens,total_tokens)
+        VALUES ('a','Codex','2026-12-01','glm-4-7',1,1);
+      INSERT INTO session_usage(device,source,session_id,model,input_tokens,total_tokens)
+        VALUES ('b','WorkBuddy','s','GLM-5.2',2,2);
+      INSERT INTO token_events(event_id,device,source,session_id,timestamp,model,input_tokens)
+        VALUES ('event','c','Codex','e','2026-12-01','glm-5-3-flash',3);
+    `);
+    const reopened = openDb(dbPath);
+    try {
+      assert.equal(reopened.prepare("SELECT model FROM daily_usage WHERE device='a'").get().model, 'glm-4.7');
+      assert.equal(reopened.prepare("SELECT model FROM session_usage WHERE device='b'").get().model, 'glm-5.2');
+      assert.equal(reopened.prepare("SELECT model FROM token_events WHERE device='c'").get().model, 'glm-5.3-flash');
+    } finally {
+      reopened.close();
+    }
+  });
+});
+
+test('启动时按名称去重仍区分旧模型所属来源和大小写', () => {
+  withDb((db, dbPath) => {
+    const add = db.prepare(`INSERT INTO token_events
+      (event_id, device, source, session_id, timestamp, model, input_tokens)
+      VALUES (?, 'dev', ?, ?, '2026-10-19T14:00:00Z', ?, 23)`);
+    add.run('a', 'Claude Code', 'first', 'AuTo');
+    add.run('b', 'Other', 'second', 'AuTo');
+    add.run('c', 'DoubaoWork', 'third', 'model-id-11');
+    add.run('d', 'Other', 'fourth', 'model-id-11');
+    add.run('e', 'Claude Code', 'fifth', 'GLM-5-3');
+    add.run('f', 'DoubaoWork', 'sixth', 'GLM-5-3');
+    const reopened = openDb(dbPath);
+    try {
+      const rows = reopened.prepare('SELECT model, input_tokens FROM token_events ORDER BY event_id').all();
+      assert.equal(rows.length, 6);
+      assert.ok(rows.every(row => row.input_tokens === 23));
+      assert.notEqual(rows[0].model, 'AuTo');
+      assert.deepEqual(rows.slice(1).map(row => row.model),
+        ['AuTo', 'doubao-seed-2.1-lite', 'model-id-11', 'glm-5.3', 'glm-5.3']);
+    } finally { reopened.close(); }
+  });
+});
+
+test('跨连接补录的混合大小写旧模型只按对应来源修复', () => {
+  withDb((_db, dbPath) => {
+    const writer = new DatabaseSync(dbPath);
+    try {
+      writer.exec(`INSERT INTO token_events(event_id, device, source, session_id, timestamp, model, input_tokens)
+        VALUES ('1','dev','Claude Code','one','2026-10-01T00:00:00Z','AuTo',3),
+               ('2','dev','Custom','two','2026-10-01T00:00:00Z','AuTo',4),
+               ('3','dev','Custom','three','2026-10-01T00:00:00Z','GLM-5-3',5),
+               ('4','dev','DoubaoWork','four','2026-10-01T00:00:00Z','MODEL-ID-42',6)`);
+    } finally { writer.close(); }
+    const reopened = openDb(dbPath);
+    try {
+      const rows = reopened.prepare('SELECT model FROM token_events ORDER BY event_id').all();
+      assert.notEqual(rows[0].model, 'AuTo');
+      assert.deepEqual(rows.slice(1).map(row => row.model), ['AuTo', 'glm-5.3', 'doubao-seed-2.1-lite']);
+    } finally { reopened.close(); }
+  });
 });

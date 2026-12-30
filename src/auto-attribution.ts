@@ -89,16 +89,27 @@ export function buildAutoAttributionPlan({
       || b.annotationConfidence - a.annotationConfidence
       || Number(b.totalTokens || 0) - Number(a.totalTokens || 0));
 
-  const highConfidence = suggestions.filter(item => item.canApply);
-  const lowConfidence = suggestions.filter(item =>
-    item.annotationConfidence >= 60 && item.annotationConfidence < threshold
-  );
+  // 一次索引已排序的建议。同一会话有多条时保留首条，计数仍按建议条数计算。
+  const applicableBySession = new Map();
+  let highConfidenceCount = 0;
+  let lowConfidenceCount = 0;
+  for (const item of suggestions) {
+    if (item.canApply) {
+      highConfidenceCount++;
+      const key = sessionKey(item);
+      if (!applicableBySession.has(key)) applicableBySession.set(key, item.applicableValues);
+    }
+    if (item.annotationConfidence >= 60 && item.annotationConfidence < threshold) lowConfidenceCount++;
+  }
   const skipped = sessions.length - suggestions.length;
-  const initiallyUnattributed = sessions.filter(isReviewIncomplete).length;
-  const remainingAfterApply = sessions.filter(session => {
-    const suggestion = highConfidence.find(item => sameSession(item, session));
-    return isReviewIncomplete(suggestion ? { ...session, ...suggestion.applicableValues } : session);
-  }).length;
+  let initiallyUnattributed = 0;
+  let remainingAfterApply = 0;
+  for (const session of sessions) {
+    const values = applicableBySession.get(sessionKey(session));
+    const incomplete = isReviewIncomplete(session);
+    if (incomplete) initiallyUnattributed++;
+    if (values ? isReviewIncomplete({ ...session, ...values }) : incomplete) remainingAfterApply++;
+  }
 
   return {
     version: AUTO_ATTRIBUTION_VERSION,
@@ -106,8 +117,8 @@ export function buildAutoAttributionPlan({
     threshold,
     totalSessions: sessions.length,
     suggestionCount: suggestions.length,
-    highConfidenceCount: highConfidence.length,
-    lowConfidenceCount: lowConfidence.length,
+    highConfidenceCount,
+    lowConfidenceCount,
     skippedCount: skipped,
     initiallyUnattributed,
     estimatedRemainingUnattributed: remainingAfterApply,
@@ -119,101 +130,10 @@ export function buildAutoAttributionPlan({
 }
 
 export function buildAutoAttributionSuggestion(session: InputRecord = {}, options: SuggestionOptions = {}) {
-  if (!canAutoWrite(session)) return null;
-
-  const now = options.now instanceof Date ? options.now : new Date(options.now || Date.now());
-  const generatedAt = options.generatedAt || toIso(now);
-  const threshold = Number(options.threshold || AUTO_ATTRIBUTION_THRESHOLD);
-  const reasons = [];
-  const values = {
-    projectAlias: normalizeText(session.manualProjectAlias || session.projectAlias) || null,
-    taskType: session.taskType || DEFAULTS.taskType,
-    outputStatus: session.outputStatus || DEFAULTS.outputStatus,
-    workPurpose: session.workPurpose || DEFAULTS.workPurpose,
-    workStage: session.workStage || DEFAULTS.workStage,
-    valueLevel: session.valueLevel || DEFAULTS.valueLevel,
-    note: normalizeText(session.note) || null
-  };
-  const fieldConfidence: Record<string, number> = {};
-
-  const alias = inferProjectAlias(session, options.projectAliasRules || []);
-  if (!values.projectAlias && alias.value) {
-    values.projectAlias = alias.value;
-    fieldConfidence.projectAlias = alias.confidence;
-    reasons.push(alias.reason);
-  }
-
-  const outputRule = inferFromOutput(session);
-  if (outputRule) {
-    applyIfDefault(values, fieldConfidence, 'taskType', outputRule.taskType, outputRule.confidence);
-    applyIfDefault(values, fieldConfidence, 'outputStatus', outputRule.outputStatus, outputRule.confidence);
-    applyIfDefault(values, fieldConfidence, 'workPurpose', outputRule.workPurpose, outputRule.confidence);
-    applyIfDefault(values, fieldConfidence, 'workStage', outputRule.workStage, outputRule.confidence);
-    applyIfDefault(values, fieldConfidence, 'valueLevel', outputRule.valueLevel, outputRule.confidence);
-    reasons.push(outputRule.reason);
-  } else {
-    const active = inferActiveStatus(session, now);
-    if (active && isDefault(values.outputStatus, 'outputStatus')) {
-      values.outputStatus = active.outputStatus;
-      fieldConfidence.outputStatus = active.confidence;
-      reasons.push(active.reason);
-    }
-    const shape = inferFromTokenShape(session);
-    if (shape) {
-      applyIfDefault(values, fieldConfidence, 'taskType', shape.taskType, shape.confidence);
-      applyIfDefault(values, fieldConfidence, 'workPurpose', shape.workPurpose, shape.confidence);
-      applyIfDefault(values, fieldConfidence, 'workStage', shape.workStage, shape.confidence);
-      reasons.push(shape.reason);
-    } else {
-      const modelContext = inferFromModelAndActivity(session, now);
-      if (modelContext) {
-        applyIfDefault(values, fieldConfidence, 'taskType', modelContext.taskType, modelContext.confidence);
-        applyIfDefault(values, fieldConfidence, 'workPurpose', modelContext.workPurpose, modelContext.confidence);
-        applyIfDefault(values, fieldConfidence, 'workStage', modelContext.workStage, modelContext.confidence);
-        reasons.push(modelContext.reason);
-      }
-    }
-  }
-
-  const changedFields = Object.entries(values)
-    .filter(([field, value]) => field !== 'note' && !sameValue(value, session[field]) && !isUnhelpfulDefault(field, value))
-    .map(([field]) => field);
-  if (!changedFields.length) return null;
-
-  const confidenceValues = Object.values(fieldConfidence).filter(value => Number.isFinite(value));
-  const annotationConfidence = confidenceValues.length
-    ? Math.min(...confidenceValues)
-    : 60;
-  const applicableFields = changedFields.filter(field => Number(fieldConfidence[field] || 0) >= threshold);
-  const applicableValues = Object.fromEntries(applicableFields.map(field => [field, values[field]]));
-  const applyConfidenceValues = applicableFields.map(field => fieldConfidence[field]);
-  const applyConfidence = applyConfidenceValues.length ? Math.min(...applyConfidenceValues) : 0;
-  const annotationReason = reasons.join('；').slice(0, 500);
-  const canApply = applicableFields.length > 0;
-
-  return {
-    device: session.device,
-    source: session.source,
-    sessionId: session.sessionId,
-    projectPath: session.projectPath || null,
-    totalTokens: session.totalTokens || 0,
-    costUSD: session.costUSD || 0,
-    model: session.model || session.pricingModel || null,
-    values,
-    changedFields,
-    applicableFields,
-    applicableValues,
-    fieldConfidence,
-    annotationSource: 'auto',
-    annotationConfidence,
-    applyConfidence,
-    annotationReason,
-    autoVersion: AUTO_ATTRIBUTION_VERSION,
-    autoRunId: null,
-    autoUpdatedAt: generatedAt,
-    canApply,
-    evidence: summarizeEvidence(session, changedFields, annotationConfidence)
-  };
+  const reasons: string[] = [];
+  const decision = autoAttributionDecision(session, options, reasons);
+  if (!decision) return null;
+  return autoSuggestionFromDecision(session, decision, reasons, options.generatedAt);
 }
 
 export function attachAutoSuggestions(sessions = [], suggestions = []) {
@@ -397,10 +317,6 @@ function summarizeEvidence(session, fields, confidence) {
   return bits.join(' · ');
 }
 
-function sameSession(left, right) {
-  return sessionKey(left) === sessionKey(right);
-}
-
 function sessionKey(row: InputRecord = {}) {
   return `${row.device || ''}::${row.source || ''}::${row.sessionId || ''}`;
 }
@@ -439,4 +355,111 @@ function toIso(value) {
 
 function normalizeText(value) {
   return String(value ?? '').trim().replace(/\s+/g, ' ');
+}
+
+// 可信度只统计决策，不需要构造可写入的建议和证据文本。
+export function autoAttributionDecision(session: InputRecord, options: SuggestionOptions, reasons?: string[]) {
+  if (!canAutoWrite(session)) return null;
+
+  const now = options.now instanceof Date ? options.now : new Date(options.now || Date.now());
+  const threshold = Number(options.threshold || AUTO_ATTRIBUTION_THRESHOLD);
+  const values = {
+    projectAlias: normalizeText(session.manualProjectAlias || session.projectAlias) || null,
+    taskType: session.taskType || DEFAULTS.taskType,
+    outputStatus: session.outputStatus || DEFAULTS.outputStatus,
+    workPurpose: session.workPurpose || DEFAULTS.workPurpose,
+    workStage: session.workStage || DEFAULTS.workStage,
+    valueLevel: session.valueLevel || DEFAULTS.valueLevel,
+    note: normalizeText(session.note) || null
+  };
+  const fieldConfidence: Record<string, number> = {};
+
+  const alias = values.projectAlias ? null : inferProjectAlias(session, options.projectAliasRules || []);
+  if (alias?.value) {
+    values.projectAlias = alias.value;
+    fieldConfidence.projectAlias = alias.confidence;
+    reasons?.push(alias.reason);
+  }
+
+  const outputRule = inferFromOutput(session);
+  if (outputRule) {
+    applyIfDefault(values, fieldConfidence, 'taskType', outputRule.taskType, outputRule.confidence);
+    applyIfDefault(values, fieldConfidence, 'outputStatus', outputRule.outputStatus, outputRule.confidence);
+    applyIfDefault(values, fieldConfidence, 'workPurpose', outputRule.workPurpose, outputRule.confidence);
+    applyIfDefault(values, fieldConfidence, 'workStage', outputRule.workStage, outputRule.confidence);
+    applyIfDefault(values, fieldConfidence, 'valueLevel', outputRule.valueLevel, outputRule.confidence);
+    reasons?.push(outputRule.reason);
+  } else {
+    const active = inferActiveStatus(session, now);
+    if (active && isDefault(values.outputStatus, 'outputStatus')) {
+      values.outputStatus = active.outputStatus;
+      fieldConfidence.outputStatus = active.confidence;
+      reasons?.push(active.reason);
+    }
+    const shape = inferFromTokenShape(session);
+    if (shape) {
+      applyIfDefault(values, fieldConfidence, 'taskType', shape.taskType, shape.confidence);
+      applyIfDefault(values, fieldConfidence, 'workPurpose', shape.workPurpose, shape.confidence);
+      applyIfDefault(values, fieldConfidence, 'workStage', shape.workStage, shape.confidence);
+      reasons?.push(shape.reason);
+    } else {
+      const modelContext = inferFromModelAndActivity(session, now);
+      if (modelContext) {
+        applyIfDefault(values, fieldConfidence, 'taskType', modelContext.taskType, modelContext.confidence);
+        applyIfDefault(values, fieldConfidence, 'workPurpose', modelContext.workPurpose, modelContext.confidence);
+        applyIfDefault(values, fieldConfidence, 'workStage', modelContext.workStage, modelContext.confidence);
+        reasons?.push(modelContext.reason);
+      }
+    }
+  }
+
+  const changedFields = Object.keys(values).filter(field => {
+    const value = values[field];
+    return field !== 'note' && value !== session[field]
+      && !sameValue(value, session[field]) && !isUnhelpfulDefault(field, value);
+  });
+  if (!changedFields.length) return null;
+
+  const confidenceValues = Object.values(fieldConfidence).filter(value => Number.isFinite(value));
+  const annotationConfidence = confidenceValues.length
+    ? Math.min(...confidenceValues)
+    : 60;
+  const applicableFields = changedFields.filter(field => Number(fieldConfidence[field] || 0) >= threshold);
+  const applyConfidenceValues = applicableFields.map(field => fieldConfidence[field]);
+  const applyConfidence = applyConfidenceValues.length ? Math.min(...applyConfidenceValues) : 0;
+
+  return { now, values, changedFields, applicableFields, fieldConfidence, annotationConfidence, applyConfidence,
+    canApply: applicableFields.length > 0 };
+}
+
+// 完整计划与看板共用建议生成逻辑，复用已完成的判断。
+export function autoSuggestionFromDecision(session: InputRecord, decision: NonNullable<ReturnType<typeof autoAttributionDecision>>,
+  reasons: string[], generatedAt?: string) {
+  const { values, changedFields, applicableFields, fieldConfidence, annotationConfidence, applyConfidence, canApply } = decision;
+  const applicableValues = Object.fromEntries(applicableFields.map(field => [field, values[field]]));
+  const annotationReason = reasons.join('；').slice(0, 500);
+
+  return {
+    device: session.device,
+    source: session.source,
+    sessionId: session.sessionId,
+    projectPath: session.projectPath || null,
+    totalTokens: session.totalTokens || 0,
+    costUSD: session.costUSD || 0,
+    model: session.model || session.pricingModel || null,
+    values,
+    changedFields,
+    applicableFields,
+    applicableValues,
+    fieldConfidence,
+    annotationSource: 'auto',
+    annotationConfidence,
+    applyConfidence,
+    annotationReason,
+    autoVersion: AUTO_ATTRIBUTION_VERSION,
+    autoRunId: null,
+    autoUpdatedAt: generatedAt || toIso(decision.now),
+    canApply,
+    evidence: summarizeEvidence(session, changedFields, annotationConfidence)
+  };
 }

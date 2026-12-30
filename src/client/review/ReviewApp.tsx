@@ -95,7 +95,6 @@ export function ReviewApp() {
       .catch(e => { setError(e.message); setLoading(false); });
   }, []);
 
-  // 挂载即强刷:乐观导航下旧缓存先行渲染,借 in-flight 去重复用导航预热的请求,新数据到达后自动上屏
   useEffect(() => {
     loadData();
   }, [loadData]);

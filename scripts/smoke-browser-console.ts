@@ -174,7 +174,7 @@ async function verifyReviewNavigation(cdp: CdpConnection) {
     returnByValue: true
   });
   await cdp.send('Runtime.evaluate', {
-    expression: 'document.querySelector(\'a[href="/review"]\')?.click()',
+    expression: 'performance.clearResourceTimings(); document.querySelector(\'a[href="/review"]\')?.click()',
     returnByValue: true
   });
 
@@ -182,6 +182,7 @@ async function verifyReviewNavigation(cdp: CdpConnection) {
   while (Date.now() - started < 5000) {
     const state = await cdp.send('Runtime.evaluate', {
       expression: `(() => ({
+        requests: performance.getEntriesByName(location.origin + '/api/data').length,
         reviewReady: Boolean(document.querySelector('.review-nav')),
         loading: document.body.innerText.includes('加载数据中'),
         navigationCount: performance.getEntriesByType('navigation').length
@@ -189,7 +190,8 @@ async function verifyReviewNavigation(cdp: CdpConnection) {
       returnByValue: true
     });
     const value = state.result?.result?.value || {};
-    if (value.reviewReady) {
+    if (value.reviewReady && Number(value.requests) > 0) {
+      if (value.requests !== 1) throw new Error('review navigation fetched dashboard data more than once');
       if (value.loading) throw new Error('review navigation showed a loading screen despite cached data');
       if (value.navigationCount !== before.result?.result?.value) {
         throw new Error('review navigation performed a full page reload');
@@ -208,13 +210,13 @@ async function waitForDashboardReady(cdp: CdpConnection, messages) {
     const state = await cdp.send('Runtime.evaluate', {
       expression: `(() => ({
         hasRoot: Boolean(document.querySelector('#root')),
-        bodyLength: document.body?.innerText?.length || 0,
+        hasNavigation: Boolean(document.querySelector('a[href="/review"]')),
         bodyText: (document.body?.innerText || '').slice(0, 400)
       }))()`,
       returnByValue: true
     });
     lastState = state.result?.result?.value || null;
-    if (lastState?.hasRoot && Number(lastState.bodyLength || 0) > 20) return;
+    if (lastState?.hasRoot && lastState.hasNavigation) return;
     await sleep(500);
   }
   throw new Error([

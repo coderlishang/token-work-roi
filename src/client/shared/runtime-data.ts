@@ -1,4 +1,5 @@
 let appData = null;
+let appDataTag = null;
 let appDataRequest = null;
 const liveSnapshots = new Map();
 const liveRequests = new Map();
@@ -12,12 +13,13 @@ export function loadAppData({ force = false } = {}) {
   // force 时若有在途请求,等它落地后再发新的,避免复用采集完成前的旧响应
   if (appDataRequest) return force ? appDataRequest.then(() => loadAppData({ force: true })) : appDataRequest;
 
-  appDataRequest = fetch('/api/data')
-    .then(response => {
+  const headers = appDataTag && appData ? { 'If-None-Match': appDataTag } : {};
+  appDataRequest = fetch('/api/data', { headers })
+    .then(async response => {
+      if (response.status === 304 && appData) return appData;
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      return response.json();
-    })
-    .then(data => {
+      const data = await response.json();
+      appDataTag = response.headers.get('ETag');
       appData = data;
       return data;
     })
@@ -53,10 +55,4 @@ export function loadLiveSnapshot(windowMinutes, { force = false } = {}) {
     });
   liveRequests.set(windowMinutes, request);
   return request;
-}
-
-export function prepareRoute(pathname) {
-  return pathname === '/live'
-    ? loadLiveSnapshot(1440, { force: true })
-    : loadAppData({ force: true });
 }

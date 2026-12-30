@@ -5,7 +5,9 @@ import { basename } from 'node:path';
 import {
   AUTO_ATTRIBUTION_THRESHOLD,
   AUTO_ATTRIBUTION_VERSION,
-  buildAutoAttributionPlan
+  buildAutoAttributionPlan,
+  autoAttributionDecision,
+  autoSuggestionFromDecision
 } from './auto-attribution.ts';
 import {
   applyAutoSessionAnnotations,
@@ -154,9 +156,7 @@ export function findGitOutputCandidates(sessions = []) {
 }
 
 function evidenceSuggestionFromAuto(item, threshold) {
-  const fields = item.applicableFields?.length ? item.applicableFields : item.changedFields || [];
-  const confidence = Number(item.applyConfidence || item.annotationConfidence || 0);
-  const canApply = Boolean(item.canApply && confidence >= threshold && fields.length);
+  const { fields, confidence, canApply } = annotationDecision(item, threshold);
   const project = safeProjectLabel(item.values?.projectAlias, item.projectPath, item.sessionId);
   const title = canApply
     ? `自动补齐 ${fields.map(fieldLabel).join('、')}`
@@ -446,4 +446,49 @@ function fieldLabel(field) {
 
 function shortHash(value) {
   return String(value || '').slice(0, 8);
+}
+
+function annotationDecision(item, threshold) {
+  const fields = item.applicableFields?.length ? item.applicableFields : item.changedFields || [];
+  const confidence = Number(item.applyConfidence || item.annotationConfidence || 0);
+  const canApply = Boolean(item.canApply && confidence >= threshold && fields.length);
+  return { fields, confidence, canApply };
+}
+
+// 可信度只需计数。看板另收集待确认和受阻会话，保留原有输入顺序。
+export function summarizeAutoEvidence(sessions, projectAliasRules, now: Date) {
+  return countAutoEvidence(sessions, projectAliasRules, now);
+}
+
+function countAutoEvidence(sessions, projectAliasRules, now: Date, suggestions?: ReturnType<typeof evidenceSuggestionFromAuto>[]) {
+  const threshold = AUTO_ATTRIBUTION_THRESHOLD;
+  const options = { projectAliasRules, now, threshold };
+  let canApplyCount = 0;
+  let draftCount = 0;
+  let blockedCount = 0;
+  const reasons: string[] | undefined = suggestions ? [] : undefined;
+  const generatedAt = suggestions ? now.toISOString() : undefined;
+  for (const session of sessions) {
+    if (reasons) reasons.length = 0;
+    const item = autoAttributionDecision(session, options, reasons);
+    if (!item) continue;
+    const { canApply, confidence } = annotationDecision(item, threshold);
+    if (canApply) canApplyCount++;
+    else {
+      if (suggestions) {
+        const suggestion = autoSuggestionFromDecision(session, item, reasons, generatedAt);
+        suggestions.push(evidenceSuggestionFromAuto(suggestion, threshold));
+      }
+      if (confidence >= 60) draftCount++;
+      else blockedCount++;
+    }
+  }
+  return { canApplyCount, draftCount, blockedCount };
+}
+
+// 看板不开启 Git 扫描，只显示不能直接写入的建议。沿用完整计划的文案、标识和并列排序。
+export function dashboardEvidence(sessions, projectAliasRules, now: Date) {
+  const suggestions: ReturnType<typeof evidenceSuggestionFromAuto>[] = [];
+  const counts = countAutoEvidence(sessions, projectAliasRules, now, suggestions);
+  return { ...counts, suggestions: suggestions.sort(compareSuggestions) };
 }

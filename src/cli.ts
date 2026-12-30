@@ -9,15 +9,7 @@ import { dirname, resolve } from 'node:path';
 import { hostname } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
-import { seedDemoDatabase } from './demo-seed.ts';
-import { auditExperimentalCollectors, detectCollectors, LIVE_COLLECT_SOURCES, liveCollectSourceNames } from './collector-registry.ts';
-import { CCUSAGE_CLI_REPORTS, ccusageInvocation, runCcusageCliImportPlan } from './ccusage-bridge.ts';
-import { applyCcusageImport, assertCcusageImportCanApply, ccusageImportWouldChange, parseCcusageJsonText, planCcusageImport, readCcusageImportInput } from './ccusage-import.ts';
-import { createSqliteBackup, defaultDbPath, deleteBudgetProfile, listBudgetProfiles, openDb, openReadOnlyDb, upsertBudgetProfile } from './db.ts';
-import { formatPrivacyCheckReport, runPrivacyCheck } from './privacy-check.ts';
-import { buildTerminalReport, formatTerminalReport } from './terminal-report.ts';
-import { buildEmptyStatuslineSnapshot, buildStatuslineSnapshot, formatStatuslineText } from './statusline.ts';
-import { buildModelPolicy, formatModelPolicy } from './model-policy.ts';
+import { auditExperimentalCollectors, detectCollectors, LIVE_COLLECT_SOURCES, liveCollectSourceNames, manualCollectNodeArgs, localNodeArgs } from './collector-registry.ts';
 import { resolveLaunchCwd, resolveViteBin } from './runtime-paths.ts';
 
 type InputRecord = Record<string, unknown>;
@@ -154,6 +146,7 @@ async function autoCommand({ route = '/', defaultOpenBrowser = true } = {}) {
 
 async function demoCommand() {
   const dbPath = resolve(USER_CWD, args.db || 'data/demo.sqlite');
+  const { seedDemoDatabase } = await import('./demo-seed.ts');
   const result = seedDemoDatabase({
     dbPath,
     demoPath: resolve(PACKAGE_ROOT, 'docs', 'demo-data', 'token-work-demo.json')
@@ -177,7 +170,7 @@ async function startCommand({ demo = false, dbPath = null, route = '/', openBrow
   const useStaticUi = hasStaticUi(launchCwd) && !args.uiPort;
   const requestedUiPort = useStaticUi ? requestedApiPort : Number(args.uiPort || await freePort(5173));
   const vitePort = requestedUiPort === 0 ? await freePort(5173) : requestedUiPort;
-  const server = spawn(process.execPath, [resolve(SOURCE_DIR, 'server.ts')], {
+  const server = spawn(process.execPath, [...localNodeArgs(), resolve(SOURCE_DIR, 'server.ts')], {
     cwd: launchCwd,
     env,
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
@@ -227,8 +220,14 @@ async function startCommand({ demo = false, dbPath = null, route = '/', openBrow
       apiPort = await waitForServerPort(server, serverStatus, serverOutput);
       if (useStaticUi) uiPort = apiPort;
     }
+    // 即将采集时预热事件小计，避免首个健康请求与采集抢占主线程。实时页无需生成看板明细。
+    let probe = '/api/data';
+    if (route === '/live') {
+      const immediate = liveCollect && /^(1|true|yes|on)$/i.test(env.SCHEDULED_COLLECT_RUN_ON_START || '');
+      probe = immediate ? '/api/source-health' : '/api/live';
+    }
     await Promise.all([
-      waitForHttp(`http://127.0.0.1:${apiPort}/api/data`, { label: 'API' }),
+      waitForHttp(`http://127.0.0.1:${apiPort}${probe}`, { label: 'API' }),
       waitForHttp(`http://127.0.0.1:${uiPort}/`, { label: 'UI' })
     ]);
   }
@@ -354,6 +353,7 @@ async function collectCommand() {
     }
   }
   const collectArgs = [
+    ...(args.apply ? manualCollectNodeArgs(sources) : []),
     'src/collect.ts',
     args.apply ? '--apply' : '--dry-run',
     '--sources',
@@ -393,6 +393,7 @@ async function coverageCommand() {
 async function compareCcusageCommand() {
   const report = String(args.report || 'session').toLowerCase();
   const threshold = Number(args.threshold || 0.01);
+  const { ccusageInvocation, runCcusageCliImportPlan } = await import('./ccusage-bridge.ts');
   const invocation = ccusageInvocation({ report, ccusageBin: args.ccusageBin });
   await ensureCcusageBridgeConfirmed({ report, commandLabel: invocation.commandLabel });
 
@@ -464,7 +465,8 @@ async function collectorsCommand() {
 
 async function importUsageCommand() {
   if (args.help) {
-    printImportUsageHelp();
+    const { CCUSAGE_CLI_REPORTS } = await import('./ccusage-bridge.ts');
+    printImportUsageHelp(CCUSAGE_CLI_REPORTS);
     return;
   }
   const format = args.format || 'ccusage-json';
@@ -486,7 +488,9 @@ async function importUsageCommand() {
   };
 
   if (args.apply) {
+    const { createSqliteBackup, openDb } = await import('./db.ts');
     const dbPath = cliDbPath();
+    const { applyCcusageImport, assertCcusageImportCanApply, ccusageImportWouldChange } = await import('./ccusage-import.ts');
     const db = openDb(dbPath);
     try {
       assertCcusageImportCanApply(db, plan);
@@ -516,6 +520,7 @@ async function buildImportUsagePlan(format) {
     if (!args.file) {
       throw new Error('import-usage requires --file <path|-> for --format=ccusage-json.');
     }
+    const { parseCcusageJsonText, planCcusageImport, readCcusageImportInput } = await import('./ccusage-import.ts');
     const payload = parseCcusageJsonText(readCcusageImportInput(args.file));
     return {
       plan: planCcusageImport(payload, {
@@ -527,6 +532,7 @@ async function buildImportUsagePlan(format) {
 
   if (format === 'ccusage-cli') {
     const report = String(args.report || 'session').toLowerCase();
+    const { ccusageInvocation, runCcusageCliImportPlan } = await import('./ccusage-bridge.ts');
     const invocation = ccusageInvocation({ report, ccusageBin: args.ccusageBin });
     await ensureCcusageBridgeConfirmed({ report, commandLabel: invocation.commandLabel });
     const { plan } = await runCcusageCliImportPlan({
@@ -581,7 +587,8 @@ async function budgetCommand() {
     return;
   }
   const action = args._[0] || 'list';
-  const db = openCliDb();
+  const { deleteBudgetProfile, listBudgetProfiles, openDb, upsertBudgetProfile } = await import('./db.ts');
+  const db = openDb(cliDbPath());
   try {
     if (action === 'list') {
       const profiles = listBudgetProfiles(db);
@@ -633,7 +640,9 @@ async function reportCommand() {
   if (!['table', 'markdown', 'json'].includes(format)) {
     throw new Error('report --format must be table, markdown, or json.');
   }
-  const db = openCliDb();
+  const { buildTerminalReport, formatTerminalReport } = await import('./terminal-report.ts');
+  const { openDb } = await import('./db.ts');
+  const db = openDb(cliDbPath());
   try {
     const report = buildTerminalReport(db, { period: args.period || 'week' });
     console.log(formatTerminalReport(report, format));
@@ -655,6 +664,7 @@ async function statuslineCommand() {
   if (!Number.isFinite(windowMinutes) || windowMinutes <= 0) {
     throw new Error('statusline --window-minutes must be a positive number.');
   }
+  const { buildEmptyStatuslineSnapshot, buildStatuslineSnapshot, formatStatuslineText } = await import('./statusline.ts');
   const snapshotOptions = {
     windowMinutes,
     source: args.source || 'all'
@@ -662,7 +672,7 @@ async function statuslineCommand() {
   let db;
   let snapshot;
   try {
-    db = openCliReadOnlyDb();
+    db = await openCliReadOnlyDb();
     snapshot = buildStatuslineSnapshot(db, snapshotOptions);
   } catch (error) {
     if (!/SQLite database not found/i.test(error.message)) throw error;
@@ -683,6 +693,7 @@ async function statuslineCommand() {
 }
 
 async function privacyCheckCommand() {
+  const { formatPrivacyCheckReport, runPrivacyCheck } = await import('./privacy-check.ts');
   const result = runPrivacyCheck({ includeUntracked: Boolean(args.includeUntracked) });
   console.log(formatPrivacyCheckReport(result));
   if (!result.ok) process.exitCode = 2;
@@ -694,9 +705,10 @@ async function policyCommand() {
     throw new Error('policy --format must be markdown, claude-md, or agents-md.');
   }
   let db;
+  const { buildModelPolicy, formatModelPolicy } = await import('./model-policy.ts');
   let sessions = [];
   try {
-    db = openCliReadOnlyDb();
+    db = await openCliReadOnlyDb();
     sessions = loadPolicySessions(db);
   } catch (error) {
     if (!/SQLite database not found/i.test(error.message)) throw error;
@@ -742,16 +754,13 @@ async function freePort(start) {
   throw new Error(`No free port found near ${start}`);
 }
 
-function openCliDb() {
-  return openDb(cliDbPath());
-}
-
-function openCliReadOnlyDb() {
+async function openCliReadOnlyDb() {
+  const { openReadOnlyDb } = await import('./db.ts');
   return openReadOnlyDb(cliDbPath());
 }
 
 function cliDbPath() {
-  return resolve(USER_CWD, args.db || process.env.DB_PATH || defaultDbPath);
+  return resolve(USER_CWD, args.db || process.env.DB_PATH || 'data/usage.sqlite');
 }
 
 function canListen(port) {
@@ -1140,7 +1149,7 @@ function printStatuslineHelp() {
   ].join('\n'));
 }
 
-function printImportUsageHelp() {
+function printImportUsageHelp(reports: string[]) {
   console.log([
     'Token Work ccusage Import',
     '',
@@ -1158,7 +1167,7 @@ function printImportUsageHelp() {
     '  daily, project daily, weekly, session, blocks, monthly',
     '',
     'ccusage CLI bridge reports:',
-    `  ${CCUSAGE_CLI_REPORTS.join(', ')}`,
+    `  ${reports.join(', ')}`,
     '',
     'Privacy:',
     '  prompt, response, messages, transcript, diff, content, and text fields are rejected.',

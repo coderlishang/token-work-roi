@@ -3,7 +3,6 @@ import { useEffect, useState } from 'react';
 import { App } from './dashboard/App.tsx';
 import { ReviewApp } from './review/ReviewApp.tsx';
 import { LiveApp } from './live/LiveApp.tsx';
-import { prepareRoute } from './shared/runtime-data.ts';
 
 const APP_ROUTES = new Set(['/', '/review', '/live', '/trust']);
 
@@ -15,8 +14,6 @@ function Root() {
       if (!APP_ROUTES.has(url.pathname)) return;
       if (push) window.history.pushState(null, '', `${url.pathname}${url.search}${url.hash}`);
       setPathname(url.pathname);
-      // 乐观切换:不等数据,后台预热目标页请求;各页面组件挂载后会借 in-flight 去重复用同一请求并自行上屏
-      prepareRoute(url.pathname).catch(() => {});
     };
     const onClick = event => {
       if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;

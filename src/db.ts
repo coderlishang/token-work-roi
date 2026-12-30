@@ -3,9 +3,9 @@ import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:f
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { configuredClaudeRequestModel } from './claude-settings.ts';
-import { DOUBAOWORK_MODEL } from './collectors/doubaowork.ts';
+import { DOUBAOWORK_MODEL } from './model-name.ts';
 import { canonicalModelName, localDateFromTimestamp } from './collectors/utils.ts';
-import { calculateCost, resolveOfficialPricing } from './pricing.ts';
+import { calculateCost, calculateResolvedCost, resolveOfficialPricing } from './pricing.ts';
 
 type InputRecord = Record<string, unknown>;
 
@@ -54,18 +54,37 @@ export function openDb(dbPath = defaultDbPath) {
   db.exec('PRAGMA journal_mode = WAL');
   db.exec('PRAGMA foreign_keys = ON');
   initSchema(db);
-  repairModelNames(db, dbPath);
-  repairArkAutoModelNames(db, dbPath);
-  repairDoubaoWorkModelNames(db, dbPath);
+  const canonical = configuredClaudeRequestModel() || 'ark-auto';
+  const legacyModels = ['auto', 'ark-auto'].filter(model => model !== canonical);
+  // 三类旧模型共用一次检查。只取候选名，不依赖迁移标记，后续导入的旧行仍可修复。
+  // 三类候选名互斥。先按名称去重，再为每个不同名称判断一次修复类型。
+  // 按来源分支，固定的 ASCII 旧名用 NOCASE 比较，不为每行创建小写副本。
+  const candidateSql = ['daily_usage', 'session_usage', 'token_events'].map(table => `
+    SELECT DISTINCT model
+    FROM ${table}
+    WHERE model LIKE 'glm-%'
+       OR CASE source
+            WHEN 'Claude Code' THEN CAST(model AS TEXT) COLLATE NOCASE IN (${legacyModels.map(() => '?').join(', ')})
+            WHEN 'DoubaoWork' THEN model LIKE 'model-id-%' OR model = 'unknown'
+          END
+  `);
+  const candidates = db.prepare(`
+    SELECT model, CASE
+      WHEN model LIKE 'glm-%' THEN 'GLM'
+      WHEN lower(model) IN (${legacyModels.map(() => '?').join(', ')}) THEN 'Claude Code'
+      ELSE 'DoubaoWork'
+    END AS family
+    FROM (${candidateSql.join(' UNION ')})
+    ORDER BY model
+  `).all(...legacyModels, ...candidateSql.flatMap(() => legacyModels));
+  repairModelNames(db, dbPath, candidates.filter(row => row.family === 'GLM'));
+  repairArkAutoModelNames(db, dbPath, canonical, legacyModels, candidates.some(row => row.family === 'Claude Code'));
+  repairDoubaoWorkModelNames(db, dbPath, candidates.filter(row => row.family === 'DoubaoWork').map(row => row.model));
   return db;
 }
 
-function repairModelNames(db, dbPath) {
-  const aliases = db.prepare(`
-    SELECT model FROM daily_usage WHERE lower(model) LIKE 'glm-%'
-    UNION SELECT model FROM session_usage WHERE lower(model) LIKE 'glm-%'
-    UNION SELECT model FROM token_events WHERE lower(model) LIKE 'glm-%'
-  `).all().filter(row => canonicalModelName(row.model) !== row.model);
+function repairModelNames(db, dbPath, candidates) {
+  const aliases = candidates.filter(row => canonicalModelName(row.model) !== row.model);
   if (!aliases.length) return;
   createSqliteBackup(db, dbPath, { reason: 'model-name-repair' });
   db.exec('BEGIN IMMEDIATE');
@@ -106,28 +125,23 @@ function repairModelNames(db, dbPath) {
 // deleted and only orphaned legacy rows are renamed. Daily rows for the
 // canonical model are then rebuilt from token_events, which are the single
 // source of truth for Claude Code aggregates.
-function repairArkAutoModelNames(db, dbPath) {
-  const canonical = configuredClaudeRequestModel() || 'ark-auto';
-  const legacyModels = ['auto', 'ark-auto'].filter(model => model !== canonical);
+function repairArkAutoModelNames(db, dbPath, canonical, legacyModels, hasLegacyModel) {
   const legacySuffixes = legacyModels;
-  // canonical 为 ark-auto 时不能把 canonical 行当遗留行统计，否则每次打开都备份并重写日行。
+  // 仅匹配本次待迁移的固定后缀，大小写与 endsWith 一致。
+  const suffixFilter = legacySuffixes.map(() => 'session_id GLOB ?').join(' OR ');
+  const suffixPatterns = legacySuffixes.map(suffix => `*:${suffix}`);
   const legacyModelList = legacyModels.map(() => '?').join(', ');
-
-  const legacyModelCount = db.prepare(`
-    SELECT count(*) AS n FROM (
-      SELECT model FROM daily_usage WHERE source = 'Claude Code' AND lower(model) IN (${legacyModelList})
-      UNION ALL SELECT model FROM session_usage WHERE source = 'Claude Code' AND lower(model) IN (${legacyModelList})
-      UNION ALL SELECT model FROM token_events WHERE source = 'Claude Code' AND lower(model) IN (${legacyModelList})
-    )
-  `).get(...legacyModels, ...legacyModels, ...legacyModels).n;
+  // 先从会话覆盖索引中找旧后缀，再按行号读取孪生比对所需的列。
   const legacySuffixRows = db.prepare(`
     SELECT event_id, device, session_id, timestamp, model,
       input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, reasoning_tokens, privacy_level
     FROM token_events
-    WHERE source = 'Claude Code'
-      AND (session_id LIKE '%:auto' OR session_id LIKE '%:ark-auto')
-  `).all().filter(row => legacySuffixes.some(suffix => row.session_id.endsWith(`:${suffix}`)));
-  if (!legacyModelCount && !legacySuffixRows.length) return;
+    WHERE rowid IN (
+      SELECT rowid FROM token_events
+      WHERE source = 'Claude Code' AND (${suffixFilter})
+    )
+  `).all(...suffixPatterns).filter(row => legacySuffixes.some(suffix => row.session_id.endsWith(`:${suffix}`)));
+  if (!hasLegacyModel && !legacySuffixRows.length) return;
 
   const legacySuffixOf = sessionId => sessionId.endsWith(':ark-auto') && legacySuffixes.includes('ark-auto')
     ? 'ark-auto'
@@ -147,15 +161,10 @@ function repairArkAutoModelNames(db, dbPath) {
   `);
   const legacySessions = db.prepare(`
     SELECT device, session_id FROM session_usage
-    WHERE source = 'Claude Code' AND (session_id LIKE '%:auto' OR session_id LIKE '%:ark-auto')
-  `).all().filter(row => legacySuffixes.some(suffix => row.session_id.endsWith(`:${suffix}`)));
+    WHERE source = 'Claude Code' AND (${suffixFilter})
+  `).all(...suffixPatterns).filter(row => legacySuffixes.some(suffix => row.session_id.endsWith(`:${suffix}`)));
   // 无实际变更时不备份不开事务；孪生每次实时检查，晚到孪生仍会被下次修复清理。
-  const legacyDailyCount = db.prepare(`
-    SELECT count(*) AS n FROM daily_usage
-    WHERE source = 'Claude Code' AND lower(model) IN (${legacyModelList})
-  `).get(...legacyModels).n;
-  const willChange = legacyModelCount > 0
-    || legacyDailyCount > 0
+  const willChange = hasLegacyModel
     || legacySuffixRows.some(row => canonicalTwin.get(
       row.device, `${legacyBaseOf(row.session_id)}:${canonical}`, row.timestamp, row.privacy_level,
       row.input_tokens, row.output_tokens, row.cache_read_tokens,
@@ -633,7 +642,7 @@ function initSchema(db) {
 
 export function upsertDaily(db, row) {
   const usage = normalizeDailyUsage(row);
-  db.prepare(`
+  usageStatement(db, dailyUpserts, `
     INSERT INTO daily_usage (
       device, source, usage_date, model, input_tokens, output_tokens,
       cache_creation_tokens, cache_read_tokens, cached_input_tokens,
@@ -692,7 +701,7 @@ export function upsertDailyBatch(db, rows) {
 
 export function upsertSession(db, row) {
   const session = normalizeSessionUsage(row);
-  db.prepare(`
+  usageStatement(db, sessionUpserts, `
     INSERT INTO session_usage (
       device, source, session_id, last_activity, project_path, model, input_tokens,
       output_tokens, cache_creation_tokens, cache_read_tokens,
@@ -2152,7 +2161,7 @@ const COST_REPAIR_EPSILON = 1e-6;
 function officialRowCost(model, tokens, usageDate, pricingData = null) {
   const pricing = resolveOfficialPricing(model, null, pricingData, usageDate);
   if (!pricing || !pricing.priced) return null;
-  return calculateCost(model, tokens, pricingData, null, usageDate);
+  return calculateResolvedCost(pricing, tokens);
 }
 
 function collectStoredCostRepairs(db, pricingData = null) {
@@ -2176,63 +2185,77 @@ function collectStoredCostRepairs(db, pricingData = null) {
     }
   }
 
-  const eventsBySession = new Map();
-  for (const row of db.prepare(`
-    SELECT device, source, session_id, timestamp, model,
-      input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, reasoning_tokens
-    FROM token_events
-  `).all()) {
-    const key = `${row.device}\u0000${row.source}\u0000${row.session_id}`;
-    let bucket = eventsBySession.get(key);
-    if (!bucket) {
-      bucket = {
-        grand: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 },
-        parts: new Map()
-      };
-      eventsBySession.set(key, bucket);
-    }
-    bucket.grand.input += row.input_tokens;
-    bucket.grand.output += row.output_tokens;
-    bucket.grand.cacheRead += row.cache_read_tokens;
-    bucket.grand.cacheWrite += row.cache_creation_tokens;
-    bucket.grand.reasoning += row.reasoning_tokens;
-    const usageDate = localDateFromTimestamp(row.timestamp);
-    const partKey = `${usageDate}\u0000${row.model}`;
-    let part = bucket.parts.get(partKey);
-    if (!part) {
-      part = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 };
-      bucket.parts.set(partKey, part);
-    }
-    part.input += row.input_tokens;
-    part.output += row.output_tokens;
-    part.cacheRead += row.cache_read_tokens;
-    part.cacheWrite += row.cache_creation_tokens;
-    part.reasoning += row.reasoning_tokens;
-  }
-
+  // 外层游标保持同一读快照。按会话索引读取，行号顺序与原全表扫描一致，
+  // 只保留当前会话的日期和模型分组，不重复传输每条事件的三列会话键。
+  const scan = storedCostScan(db);
   for (const row of db.prepare(`
     SELECT rowid AS id, device, source, session_id, model, last_activity,
       input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
       cached_input_tokens, reasoning_output_tokens, cost_usd
     FROM session_usage
-  `).all()) {
-    const bucket = eventsBySession.get(`${row.device}\u0000${row.source}\u0000${row.session_id}`);
+  `).iterate()) {
+    const grand = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 };
+    const parts = new Map();
+    if (!row.cached_input_tokens) {
+      let lastTime, lastDay, lastModel, part;
+      let utcDate = '', evening = false;
+      scan(row, (timestamp, model, input, output, cacheRead, cacheWrite, reasoning) => {
+        grand.input += input;
+        grand.output += output;
+        grand.cacheRead += cacheRead;
+        grand.cacheWrite += cacheWrite;
+        grand.reasoning += reasoning;
+        // 一次响应可拆成多行。相邻时间相同时复用解析值，同一天和模型复用同一累加器。
+        let day = lastDay;
+        if (timestamp !== lastTime) {
+          // 现代 UTC 时间在 16:00 切换北京时间日期。同一段只转换首条，非标准格式照常解析。
+          if (typeof timestamp === 'string' && timestamp.length === 24 &&
+              /^20\d\d-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d\.\d{3}Z$/.test(timestamp)) {
+            const date = timestamp.slice(0, 10);
+            const late = timestamp.slice(11, 13) >= '16';
+            if (utcDate !== date || evening !== late) day = localDateFromTimestamp(timestamp);
+            utcDate = date;
+            evening = late;
+          } else {
+            utcDate = '';
+            day = localDateFromTimestamp(timestamp);
+          }
+          lastTime = timestamp;
+        }
+        if (!part || lastModel !== model || day !== lastDay) {
+          const partKey = `${day}\u0000${model}`;
+          part = parts.get(partKey);
+          if (!part) {
+            part = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 };
+            parts.set(partKey, part);
+          }
+          lastDay = day;
+          lastModel = model;
+        }
+        part.input += input;
+        part.output += output;
+        part.cacheRead += cacheRead;
+        part.cacheWrite += cacheWrite;
+        part.reasoning += reasoning;
+      });
+    }
     let cost;
-    if (bucket && !row.cached_input_tokens
-      && bucket.grand.input === row.input_tokens
-      && bucket.grand.output === row.output_tokens
-      && bucket.grand.cacheRead === row.cache_read_tokens
-      && bucket.grand.cacheWrite === row.cache_creation_tokens
-      && bucket.grand.reasoning === row.reasoning_output_tokens) {
+    if (parts.size
+      && grand.input === row.input_tokens
+      && grand.output === row.output_tokens
+      && grand.cacheRead === row.cache_read_tokens
+      && grand.cacheWrite === row.cache_creation_tokens
+      && grand.reasoning === row.reasoning_output_tokens) {
       cost = 0;
-      for (const [partKey, part] of bucket.parts) {
+      for (const [partKey, part] of parts) {
         const [usageDate, partModel] = partKey.split('\u0000');
         // 任一事件模型未定价时整行跳过，避免把已存的非零成本改成部分/零成本
-        if (!resolveOfficialPricing(partModel, null, pricingData, usageDate)?.priced) {
+        const pricing = resolveOfficialPricing(partModel, null, pricingData, usageDate);
+        if (!pricing?.priced) {
           cost = null;
           break;
         }
-        cost += calculateCost(partModel, part, pricingData, null, usageDate);
+        cost += calculateResolvedCost(pricing, part);
       }
     } else {
       const usageDate = row.last_activity ? localDateFromTimestamp(row.last_activity) : null;
@@ -2266,12 +2289,7 @@ export function repairStoredCosts(db, pricingData = null) {
 
 // 旧采集器取不到 model_item_key 时用请求级 model_id 拼出 model-id-<n>;源记录已被 App
 // 滚动清理无法回溯,按采集器现在的口径改判为来源模型。
-function repairDoubaoWorkModelNames(db, dbPath) {
-  const staleModels = db.prepare(`
-    SELECT model FROM daily_usage WHERE source = 'DoubaoWork' AND (model LIKE 'model-id-%' OR model = 'unknown')
-    UNION SELECT model FROM session_usage WHERE source = 'DoubaoWork' AND (model LIKE 'model-id-%' OR model = 'unknown')
-    UNION SELECT model FROM token_events WHERE source = 'DoubaoWork' AND (model LIKE 'model-id-%' OR model = 'unknown')
-  `).all().map(row => row.model);
+function repairDoubaoWorkModelNames(db, dbPath, staleModels) {
   if (!staleModels.length) return;
 
   createSqliteBackup(db, dbPath, { reason: 'doubaowork-model-repair' });
@@ -2302,4 +2320,53 @@ function repairDoubaoWorkModelNames(db, dbPath) {
     db.exec('ROLLBACK');
     throw error;
   }
+}
+
+// 每个连接只编译一次日表和会话表的写入语句。参数仍逐行校验、绑定。
+type UsageStatements = WeakMap<DatabaseSync, ReturnType<DatabaseSync['prepare']>>;
+const dailyUpserts: UsageStatements = new WeakMap();
+const sessionUpserts: UsageStatements = new WeakMap();
+
+function usageStatement(db: DatabaseSync, statements: UsageStatements, sql: string) {
+  let statement = statements.get(db);
+  if (!statement) {
+    statement = db.prepare(sql);
+    statements.set(db, statement);
+  }
+  return statement;
+}
+
+// 由 SQLite 顺序回调，省去每条事件的迭代器结果和列数组。函数只在本连接的直接 SQL 中可用。
+type CostVisitor = (time, model, input, output, read, write, reasoning) => void;
+const costScans = new WeakMap<DatabaseSync, (row, visit: CostVisitor) => void>();
+
+function storedCostScan(db: DatabaseSync) {
+  const cached = costScans.get(db);
+  if (cached) return cached;
+  let visitor: CostVisitor | null = null;
+  db.function('token_work_cost_event', { directOnly: true }, (time, model, input, output, read, write, reasoning) => {
+    visitor(time, model, input, output, read, write, reasoning);
+    return 1;
+  });
+  // 有序子查询保持逐事件的浮点累加顺序。外层聚合遍历所有行，只返回一行。
+  const statement = db.prepare(`
+    SELECT SUM(token_work_cost_event(timestamp, model, input_tokens, output_tokens,
+      cache_read_tokens, cache_creation_tokens, reasoning_tokens))
+    FROM (
+      SELECT timestamp, model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, reasoning_tokens
+      FROM token_events
+      WHERE device = ? AND source = ? AND session_id = ?
+      ORDER BY rowid LIMIT -1
+    )
+  `);
+  const scan = (row, visit: CostVisitor) => {
+    visitor = visit;
+    try {
+      statement.get(row.device, row.source, row.session_id);
+    } finally {
+      visitor = null;
+    }
+  };
+  costScans.set(db, scan);
+  return scan;
 }

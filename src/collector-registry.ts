@@ -2,7 +2,6 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { configuredPath, configuredPaths } from './collector-config.ts';
-import { auditStructuredUsage } from './collectors/structured-usage.ts';
 
 const STABLE_FIELDS = [
   'date',
@@ -182,6 +181,20 @@ export function collectorLabel(id) {
 // message, coverage dry-run defaults all derive from this single list).
 export const LIVE_COLLECT_SOURCES = 'claude,codex,workbuddy,codebuddy,deepseek-harness,zcode,doubaowork';
 
+// 本地服务和采集子进程收紧新生代和 V8 后台并发。逐项尊重启动环境。
+export function localNodeArgs(semiSpace: 4 | 8 | 16 | 32 = 16) {
+  const options = process.env.NODE_OPTIONS || '';
+  const args: string[] = [];
+  if (!/--max[-_]semi[-_]space[-_]size\b/.test(options)) args.push(`--max-semi-space-size=${semiSpace}`);
+  if (!/--v8[-_]pool[-_]size\b/.test(options)) args.push('--v8-pool-size=1');
+  return args;
+}
+
+export function manualCollectNodeArgs(sources: string) {
+  const workbuddy = String(sources).split(',').some(id => id.trim().toLowerCase() === 'workbuddy');
+  return workbuddy ? localNodeArgs(4) : [];
+}
+
 export function liveCollectSourceNames() {
   const labels = LIVE_COLLECT_SOURCES.split(',').map(collectorLabel);
   if (labels.length <= 1) return labels.join(', ');
@@ -258,6 +271,7 @@ async function auditCollector(item, roots) {
       return summary;
     }
   }
+  const { auditStructuredUsage } = await import('./collectors/structured-usage.ts');
   return auditStructuredUsage({ roots });
 }
 
@@ -403,4 +417,11 @@ function addAuditSummary(target, source) {
   target.skippedOversizedFiles += source.skippedOversizedFiles || 0;
   target.parseErrors += source.parseErrors || 0;
   return target;
+}
+
+// 定时采集和请求共用 CPU。默认让短时采集在前台完成 V8 编译和 GC，尊重显式的池大小。
+export function scheduledCollectNodeArgs() {
+  const args = localNodeArgs(4);
+  if (args.includes('--v8-pool-size=1')) args.push('--single-threaded');
+  return args;
 }

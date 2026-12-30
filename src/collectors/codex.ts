@@ -19,27 +19,26 @@
  */
 
 import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { readdirSync, statSync } from 'node:fs';
 import { open, readdir, readFile, stat } from 'node:fs/promises';
 import { basename, join } from 'node:path';
-import { createInterface } from 'node:readline';
 import { configuredPaths, configuredStrings, envPathList } from '../collector-config.ts';
 import { calculateCost } from '../pricing.ts';
-import { localDateFromTimestamp, normalizeModelForGrouping } from './utils.ts';
+import { streamJsonLines, localDateFromTimestamp, normalizeModelForGrouping } from './utils.ts';
 
 /** Recursively collect all .jsonl file paths under a directory. */
-async function collectJsonlFiles(dir) {
+async function collectJsonlFiles(dir, directMetadata) {
   const results = [];
   let entries;
   try {
-    entries = await readdir(dir, { withFileTypes: true });
+    entries = directMetadata ? readdirSync(dir, { withFileTypes: true }) : await readdir(dir, { withFileTypes: true });
   } catch {
     return results;
   }
   for (const entry of entries) {
     const full = join(dir, entry.name);
     if (entry.isDirectory()) {
-      results.push(...await collectJsonlFiles(full));
+      results.push(...await collectJsonlFiles(full, directMetadata));
     } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
       results.push(full);
     }
@@ -176,9 +175,6 @@ async function parseSessionFile(filePath, sessionId, inheritedTotal = null, mini
   let sawTokenCount = false;
   let complete = true;
   const tailBytes = Number(options.tailBytes) || 0;
-  const text = tailBytes > 0 ? await readSessionTail(filePath, tailBytes) : null;
-  if (tailBytes > 0 && text == null) return { events, sawTokenCount, complete: false };
-
   // Per-file state
   let currentModel     = null;
   let previousTotal    = inheritedTotal;
@@ -191,7 +187,7 @@ async function parseSessionFile(filePath, sessionId, inheritedTotal = null, mini
   const minimumTime = minimumTimestamp ? new Date(minimumTimestamp).getTime() : null;
 
   try {
-    const lines = tailBytes > 0 ? text.split('\n') : streamSessionLines(filePath);
+    const lines = streamJsonLines(filePath, { accept: isRelevantSessionLine, tailBytes });
     for await (const raw of lines) {
       const line = raw.trim();
       if (!isRelevantSessionLine(line)) continue;
@@ -343,17 +339,6 @@ function isRelevantSessionLine(line) {
   );
 }
 
-async function* streamSessionLines(filePath) {
-  const stream = createReadStream(filePath, { encoding: 'utf8', highWaterMark: 1024 * 1024 });
-  const lines = createInterface({ input: stream, crlfDelay: Infinity });
-  try {
-    for await (const line of lines) yield line;
-  } finally {
-    lines.close();
-    stream.destroy();
-  }
-}
-
 function codexSource(originator, source) {
   const client = String(originator || '').trim().toLowerCase();
   const transport = String(source || '').trim().toLowerCase();
@@ -401,6 +386,7 @@ function collectFromSessionFiles(sessionFiles, pricingData, metadataSourcePrefix
   const seenEventKeys = new Set();
   const tokenEvents = [];
   const forkedSessionPrefixes = new Set();
+  const incompleteForks = new Set<string>();
   const replayedForkSessionPrefixes = new Set();
   const managedEventSessionPrefixes = new Set();
   const sessionSourcePrefixes = new Map();
@@ -421,11 +407,12 @@ function collectFromSessionFiles(sessionFiles, pricingData, metadataSourcePrefix
     rememberSessionSourcePrefix(prefix, source);
   }
 
-  for (const { fileSessionId, lineage, events, replayedFork } of sessionFiles) {
+  for (const { fileSessionId, lineage, events, replayedFork, incompleteFork } of sessionFiles) {
     const metadataSessionPrefix = `local:${CLIENT_KEY}:${hashableSessionPart(lineage.sessionId)}:`;
     rememberSessionSourcePrefix(metadataSessionPrefix, lineage.source);
     if (lineage.parentSessionId) {
-      forkedSessionPrefixes.add(`local:${CLIENT_KEY}:${hashableSessionPart(lineage.sessionId)}:`);
+      forkedSessionPrefixes.add(metadataSessionPrefix);
+      if (incompleteFork) incompleteForks.add(metadataSessionPrefix);
     }
     if (replayedFork) replayedForkSessionPrefixes.add(metadataSessionPrefix);
     if (!events.length) continue;
@@ -479,6 +466,13 @@ function collectFromSessionFiles(sessionFiles, pricingData, metadataSourcePrefix
     }
   }
 
+  // 同一分支可有多个快照。缺父基线或任一快照不完整时，只合并读到的事件。
+  for (const prefix of incompleteForks) {
+    forkedSessionPrefixes.delete(prefix);
+    managedEventSessionPrefixes.delete(prefix);
+    replayedForkSessionPrefixes.delete(prefix);
+  }
+
   return {
     ...buildOutput(dailyMap, sessionMap, tokenEvents, pricingData),
     reconciliation: {
@@ -518,10 +512,10 @@ function auditFromSessionFiles(sessionFiles) {
   return summary;
 }
 
-async function parseSessionFiles({ changedAfterMs = null, metadataSessionPrefixes = [] } = {}) {
-  const allFilePaths = await collectSessionFiles();
+async function parseSessionFiles({ directMetadata = false, changedAfterMs = null, metadataSessionPrefixes = [] } = {}) {
+  const allFilePaths = await collectSessionFiles(directMetadata);
   const filePaths = Number.isFinite(changedAfterMs)
-    ? await changedSessionFiles(allFilePaths, changedAfterMs)
+    ? await changedSessionFiles(allFilePaths, changedAfterMs, directMetadata)
     : allFilePaths;
   const files = [];
   for (const filePath of filePaths) {
@@ -576,6 +570,7 @@ async function parseSessionFiles({ changedAfterMs = null, metadataSessionPrefixe
     parsedFiles.push({
       ...file,
       events,
+      incompleteFork: unresolvedFork || !parsed.complete || !parsed.sawTokenCount,
       replayedFork: !Number.isFinite(changedAfterMs) && Boolean(inheritedTotal)
         && parsed.complete && parsed.sawTokenCount && events.length === 0
     });
@@ -696,30 +691,6 @@ async function readSessionText(filePath) {
   return readFile(filePath, 'utf8').catch(() => null);
 }
 
-async function readSessionTail(filePath, maxBytes) {
-  let info;
-  try {
-    info = await stat(filePath);
-  } catch {
-    return null;
-  }
-  if (info.size <= maxBytes) return readSessionText(filePath);
-
-  let handle;
-  try {
-    handle = await open(filePath, 'r');
-    const buffer = Buffer.allocUnsafe(maxBytes);
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, info.size - maxBytes);
-    const text = buffer.toString('utf8', 0, bytesRead);
-    const firstLine = text.indexOf('\n');
-    return firstLine === -1 ? '' : text.slice(firstLine + 1);
-  } catch {
-    return null;
-  } finally {
-    await handle?.close().catch(() => {});
-  }
-}
-
 async function usageTimelineFor(filePath) {
   return buildUsageTimeline(filePath);
 }
@@ -727,8 +698,9 @@ async function usageTimelineFor(filePath) {
 async function buildUsageTimeline(filePath) {
   const timeline = [];
   try {
-    for await (const raw of streamSessionLines(filePath)) {
-      if (!raw.includes('"event_msg"') || !raw.includes('"token_count"')) continue;
+    // 父会话时间线只用 token_count，先在字节上排除日志正文、会话和上下文。
+    const accept = (line: Buffer) => line.includes('"token_count"') && line.includes('"event_msg"');
+    for await (const raw of streamJsonLines(filePath, { accept })) {
       let entry;
       try { entry = JSON.parse(raw); } catch { continue; }
       if (entry.type !== 'event_msg' || entry.payload?.type !== 'token_count') continue;
@@ -753,13 +725,19 @@ function validTimestamp(value) {
   return Number.isFinite(new Date(value).getTime()) ? value : null;
 }
 
-async function collectSessionFiles() {
+async function collectSessionFiles(directMetadata) {
   const roots = [...getSessionRoots(), ...getHeadlessRoots()];
-  const nestedPaths = await Promise.all(roots.map((root) => collectJsonlFiles(root)));
+  const nestedPaths = await Promise.all(roots.map((root) => collectJsonlFiles(root, directMetadata)));
   return [...new Set(nestedPaths.flat())];
 }
 
-async function changedSessionFiles(filePaths, changedAfterMs) {
+async function changedSessionFiles(filePaths, changedAfterMs, directMetadata) {
+  if (directMetadata) {
+    return filePaths.filter(filePath => {
+      try { return statSync(filePath).mtimeMs > changedAfterMs; }
+      catch { return false; }
+    });
+  }
   const changed = await Promise.all(filePaths.map(async filePath => {
     try {
       return (await stat(filePath)).mtimeMs > changedAfterMs ? filePath : null;

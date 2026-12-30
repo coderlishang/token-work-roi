@@ -1,3 +1,5 @@
+import { pathToFileURL } from 'node:url';
+import { createServer } from 'node:http';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -7,7 +9,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import type { ProcessResult } from '../test-support/process.ts';
-import { localDateFromTimestamp } from '../src/collectors/utils.ts';
+import { localDateFromTimestamp, streamJsonLines } from '../src/collectors/utils.ts';
 import { collect } from '../src/collectors/claude-code.ts';
 import { configuredClaudeRequestModel, resetClaudeRequestModelCache } from '../src/claude-settings.ts';
 import { openDb } from '../src/db.ts';
@@ -76,6 +78,11 @@ test('collect apply rejects a second writer for the same SQLite database', async
 test('collector dates always use China Standard Time', () => {
   assert.equal(localDateFromTimestamp('2026-06-17T15:59:59.999Z'), '2026-06-17');
   assert.equal(localDateFromTimestamp('2026-06-17T16:00:00.000Z'), '2026-06-18');
+  const boundary = Date.parse('2026-06-17T16:00:00Z');
+  assert.equal(localDateFromTimestamp(boundary), '2026-06-18');
+  assert.equal(localDateFromTimestamp(boundary / 1000), '2026-06-18');
+  assert.equal(localDateFromTimestamp('1990-07-01T15:30:00Z'), '1990-07-02');
+  assert.equal(localDateFromTimestamp('invalid', null), null);
 });
 
 test('collect dry-run scans fixtures and does not write SQLite', async () => {
@@ -2761,6 +2768,724 @@ test('transcript model rewrite does not double-count on the scheduled incrementa
         assert.equal(db.prepare(`SELECT SUM(total_tokens) t FROM ${table} WHERE source='Claude Code'`).get().t, eventTotal);
       }
     } finally { db.close(); }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('late Codex parent removes replayed events and both aggregates in the same apply', async () => {
+  const fixture = createForkedCodexFixture();
+  const dir = join(fixture.codexHome, 'sessions', '2026', '06', '17');
+  const parent = join(dir, 'parent.jsonl');
+  const child = join(dir, 'child.jsonl');
+  const command = ['src/collect.ts', '--sources=codex', '--db', fixture.dbPath, '--apply', '--yes', '--json'];
+  try {
+    const original = readFileSync(parent, 'utf8');
+    rmSync(parent);
+    const lines = readFileSync(child, 'utf8').split('\n');
+    const replay = [lines[0].replace('codex-tui', 'Codex Desktop'), lines[1], lines[3]].join('\n');
+    writeFileSync(child, replay);
+    for (const phase of ['child', 'damaged', 'complete', 'repeat']) {
+      if (phase === 'damaged') {
+        writeFileSync(parent, original);
+        writeFileSync(child, replay + '\n{"type":"event_msg","payload":{"type":"token_count"');
+      }
+      if (phase === 'complete') writeFileSync(child, replay);
+      const result = await runNode(command, fixture.env);
+      assert.equal(result.code, 0, result.stderr);
+      const db = new DatabaseSync(fixture.dbPath, { readOnly: true });
+      try {
+        const totals = db.prepare(`
+          SELECT (SELECT SUM(input_tokens) FROM token_events) AS events,
+            (SELECT SUM(total_tokens) FROM session_usage) AS sessions,
+            (SELECT SUM(total_tokens) FROM daily_usage) AS daily
+        `).get();
+        const expected = phase === 'damaged' ? 300 : 150;
+        assert.deepEqual(Object.values(totals), [expected, expected, expected], phase);
+      } finally {
+        db.close();
+      }
+    }
+  } finally {
+    cleanupFixture(fixture);
+  }
+});
+
+test('Codex preserves split UTF-8 and markers, CR, CRLF and a final unterminated line', async () => {
+  const fixture = createForkedCodexFixture();
+  try {
+    const path = join(fixture.codexHome, 'sessions', '2026', '06', '17', 'parent.jsonl');
+    const [meta, context, first, second] = readFileSync(path, 'utf8').split('\n');
+    const head = meta + '\r' + context + '\r\n{"ignore":"';
+    const pad = 'x'.repeat(1024 * 1024 - Buffer.byteLength(head) - 1);
+    const text = head + pad + '跨块"}\n';
+    const boundary = 2 * 1024 * 1024 - Buffer.byteLength(text) - first.indexOf('token_count') - 4;
+    // 时间线上有单独命中的标记，也有同时命中但并非计费事件的行。
+    const noise = [
+      { type: 'event_msg', payload: { type: 'thread_settings_applied' } },
+      { type: 'other', payload: { type: 'token_count' } },
+      { type: 'other', payload: { type: 'event_msg', detail: 'token_count' } }
+    ].map(row => JSON.stringify(row)).join('\n');
+    writeFileSync(path, text + ' '.repeat(boundary) + first + '\r' + noise + '\r\n' + second);
+    const result = await runNode(['src/collect.ts', '--sources=codex', '--dry-run', '--json'], fixture.env);
+    assert.equal(result.code, 0, result.stderr);
+    const { totals } = JSON.parse(result.stdout);
+    assert.equal(totals.tokenEvents, 3);
+    assert.equal(totals.eventTotalTokens, 170);
+  } finally {
+    cleanupFixture(fixture);
+  }
+});
+
+test('reclassifying a missing Codex CLI log preserves its daily cost exactly once', async () => {
+  const fixture = createForkedCodexFixture();
+  const dir = join(fixture.codexHome, 'sessions', '2026', '06', '17');
+  const command = ['src/collect.ts', '--sources=codex', '--db', fixture.dbPath, '--apply', '--yes', '--json'];
+  try {
+    const parent = join(dir, 'parent.jsonl');
+    const original = readFileSync(parent, 'utf8').replace('gpt-5.4-mini', 'gpt-5.5');
+    writeFileSync(parent, original);
+    rmSync(join(dir, 'child.jsonl'));
+    const expected = calculateCost('gpt-5.5', { input: 150 }, null, null, '2026-06-17');
+    assert.ok(expected > 0);
+    for (const phase of ['original', 'migrated', 'repeated']) {
+      if (phase === 'migrated') {
+        writeFileSync(parent, original.replace('"parent"', '"new-session"').replaceAll('2026-06-17', '2026-06-18'));
+      }
+      const result = await runNode(command, fixture.env);
+      assert.equal(result.code, 0, result.stderr);
+      const db = new DatabaseSync(fixture.dbPath, { readOnly: true });
+      try {
+        const row = db.prepare(`
+          SELECT SUM(total_tokens) AS tokens, SUM(cost_usd) AS cost
+          FROM daily_usage WHERE usage_date = '2026-06-17'
+        `).get();
+        assert.equal(row.tokens, 150, phase);
+        assert.ok(Math.abs(Number(row.cost) - expected) < 1e-9, phase);
+      } finally {
+        db.close();
+      }
+    }
+  } finally {
+    cleanupFixture(fixture);
+  }
+});
+
+test('WorkBuddy correction picks the latest model and breaks timestamp ties by event ID', async () => {
+  const fixture = createWorkBuddyIdentityFixture();
+  const command = ['src/collect.ts', '--sources=workbuddy', '--db', fixture.dbPath, '--apply', '--yes', '--json'];
+  try {
+    const trace = JSON.parse(readFileSync(fixture.tracePath, 'utf8'));
+    const span = trace.spans[0];
+    const generation = (model, startedAt) => ({
+      ...span, spanId: undefined, startedAt,
+      toolOutput: JSON.stringify({ model, usage: { prompt_tokens: 100, completion_tokens: 20 } })
+    });
+    for (const phase of ['initial', 'latest', 'tie']) {
+      trace.spans = [
+        { type: 'tool' },
+        generation(phase === 'initial' ? 'gpt-5.4' : 'glm-5.2', '2026-06-16T15:59:59Z'),
+        generation(phase === 'tie' ? 'glm-5.2' : 'gpt-5.4',
+          phase === 'tie' ? '2026-06-17T02:00:30Z' : '2026-06-17T01:00:30Z'),
+        generation('gpt-5.5', '2026-06-17T02:00:30Z')
+      ];
+      writeFileSync(fixture.tracePath, JSON.stringify(trace));
+      const result = await runNode(command, fixture.env);
+      assert.equal(result.code, 0, result.stderr);
+      const db = new DatabaseSync(fixture.dbPath, { readOnly: true });
+      try {
+        const rows = db.prepare(`
+          SELECT model FROM token_events WHERE source = 'WorkBuddy'
+          ORDER BY timestamp DESC, event_id DESC
+        `).all();
+        assert.equal(rows.length, 3);
+        const session = db.prepare("SELECT model,total_tokens FROM session_usage WHERE source = 'WorkBuddy'").get();
+        assert.equal(session.model, rows[0].model, phase);
+        assert.equal(session.total_tokens, 360);
+        assert.equal(db.prepare("SELECT SUM(total_tokens) AS n FROM daily_usage WHERE source = 'WorkBuddy'").get().n, 360);
+      } finally { db.close(); }
+    }
+  } finally { cleanupFixture(fixture); }
+});
+
+test('incremental history keeps untouched sessions when the source exceeds the session limit', async () => {
+  const fixture = createWorkBuddyIdentityFixture();
+  const command = ['src/collect.ts', '--sources=workbuddy', '--db', fixture.dbPath, '--apply', '--yes', '--json'];
+  try {
+    const first = await runNode(command, fixture.env);
+    assert.equal(first.code, 0, first.stderr);
+    const seed = new DatabaseSync(fixture.dbPath);
+    try {
+      seed.prepare(`
+        WITH RECURSIVE entries(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM entries WHERE n < 4096)
+        INSERT INTO token_events(event_id, device, source, session_id, timestamp, model, input_tokens)
+        SELECT 'workbuddy:seed-' || n, ?, 'WorkBuddy', 'workbuddy:trace_old_' || n,
+          '2026-06-17T16:00:00.000Z', 'gpt-5.5', 1 FROM entries
+      `).run(fixture.device);
+    } finally { seed.close(); }
+    const result = await runNode(command, {
+      ...fixture.env, TOKEN_WORK_COLLECT_REASON: 'scheduled', TOKEN_WORK_SCHEDULED_INCREMENTAL: '1'
+    });
+    assert.equal(result.code, 0, result.stderr);
+    const db = new DatabaseSync(fixture.dbPath, { readOnly: true });
+    try {
+      assert.deepEqual(db.prepare(`
+        SELECT usage_date, total_tokens FROM daily_usage WHERE source = 'WorkBuddy' ORDER BY usage_date
+      `).all().map(r => [r.usage_date, r.total_tokens]), [['2026-06-17', 120], ['2026-06-18', 4096]]);
+      assert.equal(db.prepare("SELECT SUM(total_tokens) AS n FROM session_usage WHERE source = 'WorkBuddy'").get().n, 4216);
+    } finally { db.close(); }
+  } finally { cleanupFixture(fixture); }
+});
+
+test('WorkBuddy keeps different project responses with the same timestamp and usage on repeated scans', async () => {
+  const fixture = createWorkBuddyIdentityFixture();
+  const command = ['src/collect.ts', '--sources=workbuddy', '--db', fixture.dbPath, '--apply', '--yes', '--json'];
+  try {
+    rmSync(fixture.tracePath);
+    const projects = join(fixture.dir, 'workbuddy', 'projects');
+    mkdirSync(projects);
+    const row = {
+      type: 'assistant', sessionId: 'same-session', timestamp: '2026-06-17T02:00:00Z',
+      providerData: { model: 'gpt-5.5', usage: { inputTokens: 100 } }
+    };
+    const path = join(projects, 'usage.jsonl');
+    for (const ids of [['one', 'two', 'legacy'], ['one', 'two'], ['one', 'two']]) {
+      writeFileSync(path, ids.map(id => JSON.stringify({ ...row, id })).join('\n'));
+      const result = await runNode(command, fixture.env);
+      assert.equal(result.code, 0, result.stderr);
+      const db = new DatabaseSync(fixture.dbPath, { readOnly: true });
+      try {
+        assert.equal(db.prepare("SELECT COUNT(*) n FROM token_events WHERE source = 'WorkBuddy'").get().n, ids.length);
+        for (const table of ['daily_usage', 'session_usage']) {
+          assert.equal(db.prepare(`SELECT SUM(total_tokens) n FROM ${table} WHERE source = 'WorkBuddy'`).get().n, ids.length * 100);
+        }
+      } finally { db.close(); }
+    }
+  } finally { cleanupFixture(fixture); }
+});
+
+test('manual backup preserves a stale managed event even when every incoming row already matches', async () => {
+  const fixture = createWorkBuddyIdentityFixture();
+  const command = ['src/collect.ts', '--sources=workbuddy', '--db', fixture.dbPath, '--apply', '--yes', '--json'];
+  try {
+    const first = await runNode(command, fixture.env);
+    assert.equal(first.code, 0, first.stderr);
+    const writer = new DatabaseSync(fixture.dbPath);
+    try {
+      writer.exec(`
+        INSERT INTO token_events (event_id, device, source, session_id, timestamp, model)
+        SELECT 'workbuddy:stale', device, source, session_id, timestamp, model FROM token_events LIMIT 1
+      `);
+    } finally { writer.close(); }
+    const refreshed = await runNode(command, fixture.env);
+    assert.equal(refreshed.code, 0, refreshed.stderr);
+    const backup = JSON.parse(refreshed.stdout).backup;
+    assert.match(backup.fileName, /-collect\.sqlite$/);
+    for (const [path, count] of [[backup.path, 1], [fixture.dbPath, 0]] as const) {
+      const db = new DatabaseSync(path, { readOnly: true });
+      try {
+        assert.equal(db.prepare("SELECT count(*) AS n FROM token_events WHERE event_id = 'workbuddy:stale'").get().n, count);
+      } finally { db.close(); }
+    }
+    const repeated = await runNode(command, fixture.env);
+    assert.equal(repeated.code, 0, repeated.stderr);
+    assert.equal(JSON.parse(repeated.stdout).backup, null);
+  } finally { cleanupFixture(fixture); }
+});
+
+test('Codex byte tails preserve LF boundaries, split UTF-8, final records and incomplete prefixes', async () => {
+  const dir = tempDir();
+  const path = join(dir, 'tail.jsonl');
+  try {
+    const first = '{"text":"中"}';
+    const last = '{"text":"末行"}';
+    const rows = [];
+    const suffix = '前缀会被丢弃\n' + first + '\r\nignored\n' + last;
+    writeFileSync(path, 'outside' + suffix);
+    for await (const line of streamJsonLines(path, {
+      highWaterMark: 2, tailBytes: Buffer.byteLength(suffix),
+      accept: bytes => bytes.includes('"text"')
+    })) rows.push(line.trim());
+    assert.deepEqual(rows, [first, last]);
+
+    writeFileSync(path, first);
+    const whole = [];
+    for await (const line of streamJsonLines(path, { highWaterMark: 2, tailBytes: Buffer.byteLength(first) })) whole.push(line);
+    assert.deepEqual(whole, [first]);
+    const partial = [];
+    for await (const line of streamJsonLines(path, { highWaterMark: 2, tailBytes: 7 })) partial.push(line);
+    assert.deepEqual(partial, []);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('explicit push includes daily, session, event and run rows from the local fixture', async () => {
+  const fixture = createWorkBuddyIdentityFixture();
+  let body = '';
+  const receiver = createServer((req, res) => {
+    req.setEncoding('utf8');
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => res.end('ok'));
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      receiver.once('error', reject);
+      receiver.listen(0, '127.0.0.1', resolve);
+    });
+    const address = receiver.address();
+    assert.ok(address && typeof address !== 'string');
+    const result = await runNode([
+      'src/collect.ts', '--sources=workbuddy', '--db', fixture.dbPath, '--apply', '--yes',
+      '--push', `http://127.0.0.1:${address.port}/api/ingest`
+    ], fixture.env);
+    assert.equal(result.code, 0, result.stderr);
+    const payload = JSON.parse(body);
+    assert.equal(payload.daily[0].totalTokens, 120);
+    assert.equal(payload.sessions[0].totalTokens, 120);
+    assert.equal(payload.tokenEvents[0].inputTokens, 100);
+    assert.equal(payload.tokenEvents[0].outputTokens, 20);
+    assert.equal(payload.runs[0].status, 'ok');
+  } finally {
+    receiver.close();
+    cleanupFixture(fixture);
+  }
+});
+
+test('collection bounds include equivalent timestamps in an unsorted trace', async () => {
+  const fixture = createWorkBuddyIdentityFixture();
+  try {
+    const trace = JSON.parse(readFileSync(fixture.tracePath, 'utf8'));
+    const dates = [
+      '2026-06-17T02:00:30Z', '2026-06-18T02:00:30Z', '2026-06-15T02:00:30Z',
+      '2026-06-15T10:00:30+08:00', '2026-06-17T21:00:30-05:00'
+    ];
+    trace.spans = dates.map((startedAt, index) => ({ ...trace.spans[0], startedAt, spanId: 'span-' + index }));
+    writeFileSync(fixture.tracePath, JSON.stringify(trace));
+    const result = await runNode([
+      'src/collect.ts', '--sources=workbuddy', '--db', fixture.dbPath, '--dry-run', '--json'
+    ], fixture.env);
+    assert.equal(result.code, 0, result.stderr);
+    const summary = JSON.parse(result.stdout);
+    assert.equal(summary.sources[0].tokenEvents, dates.length);
+    for (const row of [summary.sources[0], summary.totals]) {
+      assert.equal(row.firstTimestamp, '2026-06-15T02:00:30.000Z');
+      assert.equal(row.lastTimestamp, '2026-06-18T02:00:30.000Z');
+    }
+  } finally {
+    rmSync(fixture.dir, { recursive: true, force: true });
+  }
+});
+
+test('WorkBuddy legacy matching separates same-time usage and retains every current response ID', async () => {
+  const fixture = createWorkBuddyIdentityFixture();
+  const command = ['src/collect.ts', '--sources=workbuddy', '--db', fixture.dbPath, '--apply', '--yes', '--json'];
+  try {
+    const trace = JSON.parse(readFileSync(fixture.tracePath, 'utf8'));
+    trace.spans[0].toolOutput = JSON.stringify([100, 100, 101].map((input, index) => ({
+      id: 'r-' + index, model: 'glm-5.2', usage: { prompt_tokens: input, completion_tokens: 20 }
+    })));
+    writeFileSync(fixture.tracePath, JSON.stringify(trace));
+    const first = await runNode(command, fixture.env);
+    assert.equal(first.code, 0, first.stderr);
+    const db = new DatabaseSync(fixture.dbPath);
+    try {
+      const originals = db.prepare('SELECT event_id FROM token_events ORDER BY event_id').all();
+      assert.equal(originals.length, 3);
+      const insert = db.prepare(`
+        INSERT INTO token_events(event_id, device, source, session_id, timestamp, model, input_tokens, output_tokens)
+        SELECT ?, device, source, 'retired', timestamp, model, ?, 20 FROM token_events LIMIT 1
+      `);
+      insert.run('workbuddy:old-a', 100);
+      insert.run('workbuddy:old-b', 101);
+      insert.run('workbuddy:other', 102);
+      const next = await runNode(command, fixture.env);
+      assert.equal(next.code, 0, next.stderr);
+      assert.deepEqual(db.prepare("SELECT event_id FROM token_events WHERE event_id <> 'workbuddy:other' ORDER BY event_id").all(), originals);
+      assert.equal(db.prepare("SELECT input_tokens FROM token_events WHERE event_id = 'workbuddy:other'").get().input_tokens, 102);
+      for (const table of ['daily_usage', 'session_usage']) {
+        assert.equal(db.prepare(`SELECT SUM(total_tokens) AS n FROM ${table}`).get().n, 483);
+      }
+    } finally {
+      db.close();
+    }
+  } finally {
+    cleanupFixture(fixture);
+  }
+});
+
+test('WorkBuddy model repair keeps the project, linked history and events outside the refresh', async () => {
+  const fixture = createWorkBuddyIdentityFixture();
+  const command = ['src/collect.ts', '--sources=workbuddy', '--db', fixture.dbPath, '--apply', '--yes', '--json'];
+  try {
+    const first = await runNode(command, fixture.env);
+    assert.equal(first.code, 0, first.stderr);
+    const db = new DatabaseSync(fixture.dbPath);
+    try {
+      const project = db.prepare('SELECT project_path AS path FROM session_usage').get().path;
+      assert.ok(project);
+      db.exec(`
+        UPDATE session_usage SET project_path = NULL;
+        INSERT INTO token_events(event_id,device,source,session_id,timestamp,model,input_tokens)
+          SELECT 'workbuddy:past',device,source,'past','2026-06-10T12:00:00Z',model,34 FROM token_events LIMIT 1;
+        INSERT INTO session_usage(device,source,session_id,project_path)
+          SELECT device,source,'past','old-project' FROM session_usage LIMIT 1;
+        INSERT INTO session_outputs(device,source,session_id,output_url,output_type,output_label)
+          SELECT device,source,session_id,'https://example.org','文章','linked' FROM session_usage WHERE session_id='past';
+      `);
+      const trace = JSON.parse(readFileSync(fixture.tracePath, 'utf8'));
+      trace.trace.modelInfo.models = ['kimi-k3-1'];
+      writeFileSync(fixture.tracePath, JSON.stringify(trace));
+      const result = await runNode(command, fixture.env);
+      assert.equal(result.code, 0, result.stderr);
+      assert.deepEqual(db.prepare('SELECT project_path,model,total_tokens FROM session_usage ORDER BY session_id')
+        .all().map(row => Object.values(row)), [['old-project', 'glm-5.2', 34], [project, 'kimi-k3', 120]]);
+      assert.equal(db.prepare('SELECT output_label FROM session_outputs').get().output_label, 'linked');
+      assert.deepEqual(db.prepare('SELECT usage_date,total_tokens FROM daily_usage ORDER BY usage_date')
+        .all().map(row => Object.values(row)), [['2026-06-10', 34], ['2026-06-17', 120]]);
+    } finally {
+      db.close();
+    }
+  } finally {
+    cleanupFixture(fixture);
+  }
+});
+
+test('a full WorkBuddy refresh repairs unrelated stored costs and backs up the original value', async () => {
+  const fixture = createWorkBuddyIdentityFixture();
+  const command = ['src/collect.ts', '--sources=workbuddy', '--db', fixture.dbPath, '--apply', '--yes', '--json'];
+  try {
+    const first = await runNode(command, fixture.env);
+    assert.equal(first.code, 0, first.stderr);
+    const db = new DatabaseSync(fixture.dbPath);
+    try {
+      db.exec(`
+        INSERT INTO daily_usage(device, source, usage_date, model, input_tokens, total_tokens, cost_usd)
+          VALUES ('other','Claude Code','2026-06-17','claude-sonnet-4-5',100,100,999);
+      `);
+      const refreshed = await runNode(command, { ...fixture.env, TOKEN_WORK_FULL_REFRESH_SOURCES: 'workbuddy' });
+      assert.equal(refreshed.code, 0, refreshed.stderr);
+      const sql = "SELECT cost_usd AS cost FROM daily_usage WHERE device='other'";
+      const cost = Number(db.prepare(sql).get().cost);
+      assert.ok(cost > 0 && cost < 1);
+      const backup = new DatabaseSync(JSON.parse(refreshed.stdout).backup.path, { readOnly: true });
+      try {
+        assert.equal(backup.prepare(sql).get().cost, 999);
+      } finally {
+        backup.close();
+      }
+    } finally {
+      db.close();
+    }
+  } finally {
+    cleanupFixture(fixture);
+  }
+});
+
+test('streaming reuses the read buffer without changing long lines, CR boundaries or early returns', async () => {
+  const dir = tempDir();
+  const path = join(dir, 'blocks.jsonl');
+  try {
+    const lines = ['首行', 'x'.repeat(48) + '末', '', '第二段', 'tail'];
+    writeFileSync(path, lines[0] + '\r' + lines[1] + '\r\n' + lines[3] + '\n' + lines[4]);
+    for (const highWaterMark of [1, 3, 7, 64]) {
+      const actual = [];
+      for await (const line of streamJsonLines(path, { highWaterMark })) actual.push(line);
+      assert.deepEqual(actual, lines);
+    }
+    for await (const line of streamJsonLines(path, { highWaterMark: 3 })) {
+      assert.equal(line, lines[0]);
+      break;
+    }
+    const filtered = [];
+    for await (const line of streamJsonLines(path, { highWaterMark: 2, accept: b => b.includes('末') })) filtered.push(line);
+    assert.deepEqual(filtered, [lines[1]]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('scheduled Codex replays count a shared event once per device', async () => {
+  const fixture = createCollectorFixture();
+  try {
+    const path = join(fixture.codexHome, 'sessions', '2026', '06', '17', 'codex-session.jsonl');
+    const env = { ...fixture.env, TOKEN_WORK_COLLECT_REASON: 'scheduled', TOKEN_WORK_SCHEDULED_INCREMENTAL: '1' };
+    for (const device of ['first', 'second', 'second']) {
+      const time = new Date(Date.now() + 60_000);
+      utimesSync(path, time, time);
+      const result = await runNode([
+        'src/collect.ts', '--sources=codex', '--device', device, '--db', fixture.dbPath, '--apply', '--yes', '--json'
+      ], env);
+      assert.equal(result.code, 0, result.stderr);
+      assert.ok(JSON.parse(result.stdout).sources[0].tokenEvents > 0);
+    }
+    const db = new DatabaseSync(fixture.dbPath, { readOnly: true });
+    try {
+      const events = db.prepare(`
+        SELECT device, SUM(input_tokens+output_tokens+cache_read_tokens+cache_creation_tokens+reasoning_tokens) AS total
+        FROM token_events GROUP BY device ORDER BY device
+      `).all();
+      assert.deepEqual(events.map(row => row.device), ['first', 'second']);
+      assert.ok(Number(events[0].total) > 0);
+      assert.equal(events[0].total, events[1].total);
+      for (const table of ['daily_usage', 'session_usage']) {
+        assert.deepEqual(db.prepare(`
+          SELECT device, SUM(total_tokens) AS total FROM ${table} GROUP BY device ORDER BY device
+        `).all(), events);
+      }
+    } finally { db.close(); }
+  } finally { cleanupFixture(fixture); }
+});
+
+test('direct JSONL reads keep split UTF-8 across the async block and stop cleanly', async () => {
+  const dir = tempDir();
+  const file = join(dir, 'blocks.jsonl');
+  try {
+    const lines = ['x'.repeat(15 * 65536 - 1) + '界', '', 'y'.repeat(65536) + '尾', 'end'];
+    writeFileSync(file, lines[0] + '\r\n' + lines[2] + '\r' + lines[3]);
+    for (const directRead of [false, true]) {
+      const options = { highWaterMark: 65536, directRead };
+      const rows = [];
+      for await (const line of streamJsonLines(file, options)) rows.push(line);
+      assert.deepEqual(rows, lines);
+      for await (const line of streamJsonLines(file, options)) {
+        assert.equal(line, lines[0]);
+        break;
+      }
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('incremental session grouping preserves model and Beijing date when a request is replayed', async () => {
+  const fixture = createZcodeFixture();
+  const args = ['src/collect.ts', '--sources=zcode', '--db', fixture.dbPath, '--apply', '--yes', '--json'];
+  try {
+    const first = zcodeLine('req-1', 'sess_a');
+    const later = zcodeLine('req-2', 'sess_a').replace('01:00:00', '16:00:00');
+    const other = zcodeLine('req-3', 'sess_a').replace('GLM-5.3', 'gpt-5');
+    writeFileSync(fixture.rolloutA, [first, later, other].join('\n'));
+    const initial = await runNode(args, fixture.env);
+    assert.equal(initial.code, 0, initial.stderr);
+    writeFileSync(fixture.rolloutA, first);
+    markStale(fixture.rolloutB);
+    const replay = await runNode(args, {
+      ...fixture.env, TOKEN_WORK_COLLECT_REASON: 'scheduled', TOKEN_WORK_SCHEDULED_INCREMENTAL: '1'
+    });
+    assert.equal(replay.code, 0, replay.stderr);
+    assertZcodeTotals(fixture.dbPath, { a: 3, b: 1 });
+    const db = new DatabaseSync(fixture.dbPath, { readOnly: true });
+    try {
+      const rows = db.prepare(`
+        SELECT usage_date, model, total_tokens FROM daily_usage WHERE source = 'ZCode'
+        ORDER BY usage_date, model
+      `).all();
+      assert.deepEqual(rows.map(row => [row.usage_date, row.total_tokens]), [
+        ['2026-09-17', 279198], ['2026-09-17', 139599], ['2026-09-18', 139599]
+      ]);
+      assert.notEqual(rows[0].model, rows[1].model);
+      assert.equal(rows[0].model, rows[2].model);
+    } finally { db.close(); }
+  } finally { cleanupFixture(fixture); }
+});
+
+test('scheduled Codex metadata reads match async discovery across forks, missing roots and exact mtime bounds', async () => {
+  const { collectWithAudit } = await import('../src/collectors/codex.ts');
+  const fixture = createForkedCodexFixture();
+  const saved = { CODEX_HOME: process.env.CODEX_HOME, TOKEN_WORK_HEADLESS_DIR: process.env.TOKEN_WORK_HEADLESS_DIR };
+  try {
+    process.env.CODEX_HOME = fixture.codexHome;
+    process.env.TOKEN_WORK_HEADLESS_DIR = join(fixture.dir, 'empty');
+    const dir = join(fixture.codexHome, 'sessions', '2026', '06', '17');
+    const cut = Date.parse('2026-06-17T02:00:00Z');
+    utimesSync(join(dir, 'parent.jsonl'), cut / 1000, cut / 1000);
+    utimesSync(join(dir, 'child.jsonl'), cut / 1000 + 1, cut / 1000 + 1);
+    for (const changedAfterMs of [cut - 1, cut, cut + 1000]) {
+      const expected = await collectWithAudit(null, { changedAfterMs });
+      const direct = await collectWithAudit(null, { changedAfterMs, directMetadata: true });
+      assert.deepEqual(direct, expected);
+      assert.equal(direct.audit.candidateFiles, changedAfterMs < cut ? 2 : changedAfterMs === cut ? 1 : 0);
+    }
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    cleanupFixture(fixture);
+  }
+});
+
+test('scheduled ZCode directory refresh backs up changes but leaves identical usage and workspace rows intact', async () => {
+  const f = createZcodeFixture();
+  const args = ['src/collect.ts', '--sources=zcode', '--db', f.dbPath, '--apply', '--yes', '--json'];
+  const env = { ...f.env, TOKEN_WORK_COLLECT_REASON: 'scheduled', TOKEN_WORK_SCHEDULED_INCREMENTAL: '1' };
+  try {
+    const first = await runNode(args, f.env);
+    assert.equal(first.code, 0, first.stderr);
+    const original = JSON.parse(first.stdout).backup.path;
+    const past = new Date(Date.now() - 48 * 3600000);
+    utimesSync(original, past, past);
+    markStale(f.rolloutA);
+    markStale(f.rolloutB);
+    const read = () => {
+      const db = new DatabaseSync(f.dbPath, { readOnly: true });
+      try {
+        return db.prepare("SELECT rowid, * FROM session_usage WHERE source='ZCode' ORDER BY session_id").all();
+      } finally { db.close(); }
+    };
+    const before = read();
+    const same = await runNode(args, env);
+    assert.equal(same.code, 0, same.stderr);
+    assert.equal(JSON.parse(same.stdout).backup, null);
+    assert.ok(existsSync(original));
+    assert.deepEqual(read(), before);
+    const db = new DatabaseSync(f.dbPath);
+    try {
+      db.exec("UPDATE session_usage SET project_path = 'old' WHERE session_id = 'sess_dir_only'");
+      db.exec("INSERT INTO daily_usage(device, source, usage_date, model) SELECT device, 'ZCode', '1999-01-01', 'old' FROM session_usage LIMIT 1");
+    } finally { db.close(); }
+    const changed = await runNode(args, env);
+    assert.equal(changed.code, 0, changed.stderr);
+    const backup = new DatabaseSync(JSON.parse(changed.stdout).backup.path, { readOnly: true });
+    try {
+      assert.equal(backup.prepare("SELECT project_path FROM session_usage WHERE session_id='sess_dir_only'").get().project_path, 'old');
+    } finally { backup.close(); }
+    assertZcodeTotals(f.dbPath, { a: 1, b: 1 });
+    const after = new DatabaseSync(f.dbPath, { readOnly: true });
+    try {
+      assert.equal(after.prepare("SELECT COUNT(*) AS n FROM daily_usage WHERE usage_date='1999-01-01'").get().n, 0);
+    } finally { after.close(); }
+  } finally { cleanupFixture(f); }
+});
+
+test('scheduled ZCode rechecks an external commit after the directory preview and protects the newer snapshot', async () => {
+  const f = createZcodeFixture();
+  const args = ['src/collect.ts', '--sources=zcode', '--db', f.dbPath, '--apply', '--yes', '--json'];
+  try {
+    const first = await runNode(args, f.env);
+    assert.equal(first.code, 0, first.stderr);
+    const past = new Date(Date.now() - 48 * 3600000);
+    utimesSync(JSON.parse(first.stdout).backup.path, past, past);
+    markStale(f.rolloutA);
+    markStale(f.rolloutB);
+    const hook = join(f.dir, 'external.mjs');
+    writeFileSync(hook, `
+      import { DatabaseSync } from 'node:sqlite';
+      const exec = DatabaseSync.prototype.exec;
+      let committed = false;
+      DatabaseSync.prototype.exec = function(sql) {
+        const result = exec.call(this, sql);
+        if (!committed && sql === 'ROLLBACK') {
+          committed = true;
+          const other = new DatabaseSync(process.env.DB_PATH);
+          try { other.exec("UPDATE session_usage SET project_path='external' WHERE session_id='sess_b'"); }
+          finally { other.close(); }
+        }
+        return result;
+      };
+    `);
+    const raced = await runNode(args, {
+      ...f.env, TOKEN_WORK_COLLECT_REASON: 'scheduled', TOKEN_WORK_SCHEDULED_INCREMENTAL: '1',
+      DB_PATH: f.dbPath, NODE_OPTIONS: '--import=' + pathToFileURL(hook).href
+    });
+    assert.equal(raced.code, 0, raced.stderr);
+    const backup = new DatabaseSync(JSON.parse(raced.stdout).backup.path, { readOnly: true });
+    try {
+      assert.equal(backup.prepare("SELECT project_path FROM session_usage WHERE session_id='sess_b'").get().project_path, 'external');
+    } finally { backup.close(); }
+    assertZcodeTotals(f.dbPath, { a: 1, b: 1 });
+  } finally { cleanupFixture(f); }
+});
+
+test('manual WorkBuddy and unchanged ZCode publish together and isolate a failed source', async () => {
+  const f = createZcodeFixture();
+  const wb = createWorkBuddyIdentityFixture();
+  try {
+    const config = JSON.parse(readFileSync(f.env.TOKEN_WORK_CONFIG, 'utf8'));
+    config.collectors.workbuddy = JSON.parse(readFileSync(wb.env.TOKEN_WORK_CONFIG, 'utf8')).collectors.workbuddy;
+    writeFileSync(f.env.TOKEN_WORK_CONFIG, JSON.stringify(config));
+    const args = ['src/collect.ts', '--sources=zcode,workbuddy', '--db', f.dbPath, '--apply', '--yes', '--json'];
+    const first = await runNode(args, f.env);
+    assert.equal(first.code, 0, first.stderr);
+    markStale(f.rolloutA);
+    markStale(f.rolloutB);
+    const hook = join(f.dir, 'observe.mjs');
+    const log = join(f.dir, 'observed');
+    writeFileSync(hook, `
+      import { DatabaseSync } from 'node:sqlite';
+      import { appendFileSync } from 'node:fs';
+      const exec = DatabaseSync.prototype.exec;
+      let armed = true;
+      DatabaseSync.prototype.exec = function(sql) {
+        const result = exec.call(this, sql);
+        if (armed && process.env.EXTERNAL_EDIT && sql === 'ROLLBACK') {
+          armed = false;
+          const writer = new DatabaseSync(process.env.DB_PATH);
+          try { writer.exec("UPDATE session_usage SET project_path='external' WHERE session_id='sess_b'"); }
+          finally { writer.close(); }
+        }
+        if (armed && sql === 'SAVEPOINT collector_source') {
+          armed = false;
+          if (process.env.FAIL_WRITE) {
+            exec.call(this, "CREATE TEMP TRIGGER fail_run BEFORE INSERT ON collection_runs " +
+              "WHEN NEW.source='WorkBuddy' BEGIN SELECT RAISE(ABORT, 'blocked WorkBuddy run'); END");
+          }
+        }
+        if (sql === 'RELEASE collector_source') {
+          const other = new DatabaseSync(process.env.DB_PATH, { readOnly: true });
+          try {
+            appendFileSync(process.env.LOG_PATH, String(other.prepare('SELECT COUNT(*) AS n FROM collection_runs').get().n));
+          } finally { other.close(); }
+        }
+        return result;
+      };
+    `);
+    const env = {
+      ...f.env, TOKEN_WORK_COLLECT_REASON: 'manual', TOKEN_WORK_SCHEDULED_INCREMENTAL: '1',
+      TOKEN_WORK_FULL_REFRESH_SOURCES: 'workbuddy', DB_PATH: f.dbPath, LOG_PATH: log,
+      NODE_OPTIONS: '--import=' + pathToFileURL(hook).href
+    };
+    const success = await runNode(args, env);
+    assert.equal(success.code, 0, success.stderr);
+    assert.ok(JSON.parse(success.stdout).backup.path);
+    assert.equal(readFileSync(log, 'utf8'), '22');
+    const trace = JSON.parse(readFileSync(wb.tracePath, 'utf8'));
+    trace.spans[0].toolOutput = JSON.stringify({ model: 'auto', usage: { prompt_tokens: 900, completion_tokens: 20 } });
+    writeFileSync(wb.tracePath, JSON.stringify(trace));
+    const failed = await runNode(args, { ...env, FAIL_WRITE: '1' });
+    assert.equal(failed.code, 1);
+    assert.match(failed.stderr, /blocked WorkBuddy run/);
+    assert.equal(readFileSync(log, 'utf8'), '224');
+    const db = new DatabaseSync(f.dbPath, { readOnly: true });
+    try {
+      assert.deepEqual(db.prepare('SELECT source FROM collection_runs ORDER BY id').all().map(r => r.source),
+        ['ZCode', 'WorkBuddy', 'ZCode', 'WorkBuddy', 'ZCode']);
+      assert.equal(db.prepare("SELECT SUM(input_tokens) AS n FROM token_events WHERE source='WorkBuddy'").get().n, 100);
+      assert.equal(db.prepare("SELECT SUM(total_tokens) AS n FROM daily_usage WHERE source='WorkBuddy'").get().n, 120);
+      assert.equal(db.prepare("SELECT SUM(total_tokens) AS n FROM session_usage WHERE source='WorkBuddy'").get().n, 120);
+      assert.equal(db.prepare("PRAGMA integrity_check").get().integrity_check, 'ok');
+    } finally { db.close(); }
+    const raced = await runNode(args, { ...env, EXTERNAL_EDIT: '1' });
+    assert.equal(raced.code, 0, raced.stderr);
+    assert.equal(readFileSync(log, 'utf8'), '224');
+    const after = new DatabaseSync(f.dbPath, { readOnly: true });
+    try {
+      assert.equal(after.prepare("SELECT project_path FROM session_usage WHERE session_id='sess_b'").get().project_path, 'project-b');
+      assert.equal(after.prepare("SELECT SUM(input_tokens) AS n FROM token_events WHERE source='WorkBuddy'").get().n, 900);
+    } finally { after.close(); }
+  } finally {
+    cleanupFixture(wb);
+    cleanupFixture(f);
+  }
+});
+
+test('scheduled mode alone never authorizes a non-interactive write', async () => {
+  const dir = tempDir();
+  const dbPath = join(dir, 'usage.sqlite');
+  try {
+    const result = await runNode(['src/collect.ts', '--sources=claude', '--db', dbPath, '--apply', '--json'], {
+      TOKEN_WORK_COLLECT_CONFIRMED: '',
+      TOKEN_WORK_COLLECT_REASON: 'scheduled',
+      TOKEN_WORK_SCHEDULED_INCREMENTAL: '1'
+    });
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /requires --yes in non-interactive shells/);
+    assert.deepEqual(readdirSync(dir), []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

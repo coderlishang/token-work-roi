@@ -106,8 +106,8 @@ export function App({ routeMode = 'dashboard' }) {
       .finally(() => setRefreshing(false));
   }, []);
 
-  // 挂载即强刷:乐观导航下旧缓存先行渲染,这里借 in-flight 去重复用导航预热的请求,新数据到达后自动上屏
-  useEffect(() => { loadData(); }, [loadData]);
+  // 看板与可信度共用组件，切换时也要刷新。
+  useEffect(() => { loadData(); }, [loadData, routeMode]);
 
   const loadCollectionCoverage = useCallback(() => {
     setCoverageLoading(true);

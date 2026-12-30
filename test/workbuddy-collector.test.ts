@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync, existsSync } from 'node:fs';
@@ -818,6 +819,281 @@ test('WorkBuddy skips terminalTitleGenerator child spans regardless of model', a
   } finally {
     delete process.env.TOKEN_WORK_CONFIG;
     rmSync(baseDir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WorkBuddy keeps split UTF-8, bad lines and the last equal-size snapshot across workspace changes', async () => {
+  const { dir, configPath } = makeConfig('', '');
+  try {
+    const projects = join(dir, 'projects');
+    mkdirSync(projects);
+    const row = {
+      id: 'one', type: 'assistant', sessionId: 'first', cwd: '/repo/a',
+      timestamp: '2026-09-05T15:59:59.999Z',
+      providerData: { model: 'gpt-5.5', rawUsage: { prompt_tokens: 100 } }
+    };
+    const prefix = '{"padding":"';
+    const padding = 'x'.repeat(256 * 1024 - Buffer.byteLength(prefix + '","cwd":"/repo/') - 1);
+    const { cwd, ...rest } = row;
+    const first = JSON.stringify({ padding, cwd: '/repo/跨块', ...rest });
+    const second = { ...row, id: 'two', sessionId: 'second' };
+    const last = { ...second, cwd: '/repo/最后', timestamp: '2026-09-05T16:00:00Z' };
+    const smaller = { ...row, providerData: { model: 'other', usage: { inputTokens: 1 } } };
+    writeFileSync(join(projects, 'a.jsonl'), [
+      first, '{"broken":', JSON.stringify(second), JSON.stringify(smaller), JSON.stringify(last)
+    ].join('\r\n').replace('}\r\n{', '}\r{'));
+    process.env.TOKEN_WORK_CONFIG = configPath;
+    resetConfigCache();
+    const result = await collect();
+    assert.equal(result.audit.parseErrors, 1);
+    assert.deepEqual(result.modelsJson.entries.map(s => s.workspaceLabel), ['跨块', '最后']);
+    assert.deepEqual(result.tokenEvents.map(e => e.inputTokens), [100, 100]);
+    assert.notEqual(result.tokenEvents[0].repoPathHash, result.tokenEvents[1].repoPathHash);
+    assert.deepEqual(result.graphJson.contributions.map(d => d.date), ['2026-09-05', '2026-09-06']);
+  } finally {
+    delete process.env.TOKEN_WORK_CONFIG;
+    resetConfigCache();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WorkBuddy trace projection retains original indices and audits malformed outputs after agent filtering', async () => {
+  const { dir, configPath } = makeConfig('', '');
+  const traceDir = join(dir, 'traces');
+  const usage = { prompt_tokens: 120, completion_tokens: 45 };
+  const response = { model: 'glm-5.2', usage, choices: [{ content: 'discarded text' }] };
+  const traceId = 'trace_projected';
+  const mixed = [null, 12, {}, response, { ...response, id: 'new' }];
+  makeTraceFile(traceDir, 123, traceId, [
+    { type: 'agent', spanId: 'title', agentName: 'terminalTitleGenerator' },
+    { type: 'generation', parentId: 'title', toolOutput: '{' },
+    { type: 'generation', toolOutput: null },
+    { type: 'generation', toolOutput: '{' },
+    { type: 'generation', toolOutput: JSON.stringify(mixed) },
+    { type: 'generation', toolOutput: JSON.stringify({ ...response, id: 'new' }) }
+  ]);
+  const config = JSON.parse(readFileSync(configPath, 'utf8'));
+  config.collectors.workbuddy.tracesDir = traceDir;
+  writeFileSync(configPath, JSON.stringify(config));
+  const previous = process.env.TOKEN_WORK_CONFIG;
+  process.env.TOKEN_WORK_CONFIG = configPath;
+  resetConfigCache();
+  try {
+    const result = await collect();
+    const legacyId = (spanId, respIndex) => 'workbuddy:' + createHash('sha256')
+      .update(JSON.stringify({ traceId, spanId, respIndex })).digest('hex').slice(0, 32);
+    assert.equal(result.audit.parseErrors, 1);
+    assert.equal(result.audit.skippedNoTokenRecords, 1);
+    assert.equal(result.tokenEvents.length, 2);
+    assert.equal(result.tokenEvents[0].eventId, legacyId(4, 3));
+    assert.deepEqual(result.tokenEvents[1].legacyEventIds, [legacyId(4, 4), legacyId(5, 0)]);
+    assert.ok(!JSON.stringify(result).includes('discarded text'));
+  } finally {
+    if (previous === undefined) delete process.env.TOKEN_WORK_CONFIG;
+    else process.env.TOKEN_WORK_CONFIG = previous;
+    resetConfigCache();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WorkBuddy groups stored lookups by project file and retains the larger token snapshot', async () => {
+  const { dir, configPath } = makeConfig('', '');
+  const previous = process.env.TOKEN_WORK_CONFIG;
+  try {
+    const projects = join(dir, 'projects');
+    mkdirSync(projects);
+    for (const name of ['a', 'b']) {
+      const rows = [1, 2].map(i => JSON.stringify({
+        id: name + i, type: 'assistant', sessionId: name, cwd: '/repo/a',
+        timestamp: '2026-09-05T15:59:59.999Z',
+        providerData: { model: 'gpt-5.5', rawUsage: { prompt_tokens: 100 } }
+      }));
+      writeFileSync(join(projects, name + '.jsonl'), rows.join('\n'));
+    }
+    process.env.TOKEN_WORK_CONFIG = configPath;
+    resetConfigCache();
+    const sizes: number[] = [];
+    let active = false;
+    const result = await collect(null, {
+      withStoredResponses(work) {
+        assert.equal(active, false);
+        active = true;
+        sizes.push(0);
+        try { work(); } finally { active = false; }
+      },
+      getStoredResponse() {
+        assert.ok(active);
+        const input = ++sizes[sizes.length - 1] === 1 ? 150 : 50;
+        return { model: 'gpt-5.5', tokens: { input, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 } };
+      }
+    });
+    assert.deepEqual(sizes, [2, 2]);
+    assert.deepEqual(result.tokenEvents.map(e => e.inputTokens).sort(), [100, 100, 150, 150]);
+  } finally {
+    if (previous === undefined) delete process.env.TOKEN_WORK_CONFIG;
+    else process.env.TOKEN_WORK_CONFIG = previous;
+    resetConfigCache();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WorkBuddy audits large ignored lines and decodes escaped usage fields and Unicode exactly', async () => {
+  const { dir, configPath } = makeConfig('', '');
+  const previous = process.env.TOKEN_WORK_CONFIG;
+  try {
+    const projects = join(dir, 'projects');
+    mkdirSync(projects);
+    const usage = { prompt_tokens: 100, completion_tokens: 7 };
+    const row = {
+      id: '响应𝄞', type: 'assistant', sessionId: '会话', cwd: '/repo/项目🌊',
+      timestamp: '2026-09-05T16:00:00Z', providerData: { model: 'gpt-5.5', usage }
+    };
+    const path = join(projects, 'a.jsonl');
+    process.env.TOKEN_WORK_CONFIG = configPath;
+    resetConfigCache();
+    const compact = [row, { ...row, id: '第二条', providerData: { model: 'gpt-5.5', rawUsage: usage } }];
+    writeFileSync(path, compact.map(x => JSON.stringify(x)).join('\n'));
+    const expected = await collect();
+    const padding = '中文🌊'.repeat(14500);
+    const large = compact.map(x => JSON.stringify({ padding, ...x })
+      .replace('"providerData"', '"prov\\u0069derData"').replace('"usage"', '"\\u0075sage"'));
+    writeFileSync(path, [
+      JSON.stringify({ type: 'other', padding }), JSON.stringify({ padding, type: 'assistant' }),
+      JSON.stringify({ padding }).slice(0, -1), ' '.repeat(2200), ...large
+    ].join('\r\n'));
+    for (const directRead of [false, true]) {
+      const result = await collect(null, { directRead });
+      assert.equal(result.audit.parseErrors, 1);
+      assert.equal(result.tokenEvents.length, 2);
+      assert.deepEqual(result.tokenEvents, expected.tokenEvents);
+      assert.deepEqual(result.graphJson, expected.graphJson);
+      assert.deepEqual(result.modelsJson, expected.modelsJson);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.TOKEN_WORK_CONFIG;
+    else process.env.TOKEN_WORK_CONFIG = previous;
+    resetConfigCache();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WorkBuddy large rawUsage rows keep millisecond dates around the numeric cutoff and midnight', async () => {
+  const { dir, configPath } = makeConfig('', '');
+  const previous = process.env.TOKEN_WORK_CONFIG;
+  try {
+    const projects = join(dir, 'projects');
+    mkdirSync(projects);
+    const path = join(projects, 'times.jsonl');
+    const times = [999999999999, 1000000000000, 1000000000001, Date.parse('2026-09-05T15:59:59.999Z'), Date.parse('2026-09-05T16:00:00Z')];
+    const line = (timestamp, i) => JSON.stringify({
+      id: 'id' + i, type: 'assistant', sessionId: 'session', timestamp,
+      padding: '项目'.repeat(2000), providerData: { model: 'gpt-5.5', rawUsage: { prompt_tokens: i + 1 } }
+    });
+    process.env.TOKEN_WORK_CONFIG = configPath;
+    resetConfigCache();
+    writeFileSync(path, times.map((ms, i) => line(new Date(ms).toISOString(), i)).join('\n'));
+    const original = await collect();
+    writeFileSync(path, times.map(line).concat(line(9e15, 7)).join('\n'));
+    const result = await collect(null, { directRead: true });
+    assert.equal(result.audit.parseErrors, 1);
+    assert.equal(result.tokenEvents.length, 5);
+    assert.deepEqual(result.tokenEvents, original.tokenEvents);
+    assert.deepEqual(result.graphJson, original.graphJson);
+  } finally {
+    if (previous === undefined) delete process.env.TOKEN_WORK_CONFIG;
+    else process.env.TOKEN_WORK_CONFIG = previous;
+    resetConfigCache();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WorkBuddy preserves rawUsage at the byte search limit and audits malformed longer rows', async () => {
+  const { dir, configPath } = makeConfig('', '');
+  const previous = process.env.TOKEN_WORK_CONFIG;
+  try {
+    const projects = join(dir, 'projects');
+    mkdirSync(projects);
+    process.env.TOKEN_WORK_CONFIG = configPath;
+    resetConfigCache();
+    const lines = [8191, 8192, 8193, 65537].map(size => {
+      const row = JSON.stringify({
+        id: '记录' + size, sessionId: '会话', type: 'assistant', timestamp: '2026-07-01T00:00:00Z',
+        padding: '', providerData: { model: 'gpt-5.5', rawUsage: { prompt_tokens: size } }
+      });
+      return row.replace('"padding":""', '"padding":"' + 'a'.repeat(size - Buffer.byteLength(row)) + '"');
+    });
+    writeFileSync(join(projects, 'test.jsonl'), [...lines, lines[3].slice(0, -1)].join('\n'));
+    for (const directRead of [false, true]) {
+      const result = await collect(null, { directRead });
+      assert.equal(result.audit.parseErrors, 1);
+      assert.equal(result.tokenEvents.length, 4);
+      assert.equal(result.graphJson.contributions[0].clients[0].tokens.input, 90113);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.TOKEN_WORK_CONFIG;
+    else process.env.TOKEN_WORK_CONFIG = previous;
+    resetConfigCache();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WorkBuddy checks the full record when rawUsage crosses the prefix or occurs in unrelated text', async () => {
+  const { dir, configPath } = makeConfig('', '');
+  const previous = process.env.TOKEN_WORK_CONFIG;
+  try {
+    const projects = join(dir, 'projects');
+    mkdirSync(projects);
+    process.env.TOKEN_WORK_CONFIG = configPath;
+    resetConfigCache();
+    const rows = [8184, 8185, 8192, 9000].map(offset => {
+      const row = JSON.stringify({
+        id: 'id' + offset, type: 'assistant', sessionId: '会话', timestamp: '2026-07-01T00:00:00Z',
+        pad: '', providerData: { model: 'gpt-5.5', rawUsage: { prompt_tokens: 5 } }, tail: '长'.repeat(22000)
+      });
+      const fill = offset - Buffer.byteLength(row.slice(0, row.indexOf('rawUsage')));
+      return row.replace('"pad":""', '"pad":"' + 'x'.repeat(fill) + '"');
+    });
+    const unrelated = JSON.stringify({ type: 'assistant', note: 'rawUsage' + 'x'.repeat(9000) });
+    writeFileSync(join(projects, 'prefix.jsonl'), [...rows, unrelated, unrelated.slice(0, -1), rows[0].slice(0, -1)].join('\n'));
+    for (const directRead of [true, false]) {
+      const result = await collect(null, { directRead });
+      assert.equal(result.audit.parseErrors, 2);
+      assert.equal(result.tokenEvents.length, 4);
+      assert.equal(result.graphJson.contributions[0].clients[0].tokens.input, 20);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.TOKEN_WORK_CONFIG;
+    else process.env.TOKEN_WORK_CONFIG = previous;
+    resetConfigCache();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('WorkBuddy project responses keep separate legacy lists and the last equal-sized model', async () => {
+  const { dir, configPath } = makeConfig('', '');
+  const previous = process.env.TOKEN_WORK_CONFIG;
+  try {
+    process.env.TOKEN_WORK_CONFIG = configPath;
+    resetConfigCache();
+    const projects = join(dir, 'projects');
+    mkdirSync(projects);
+    const response = (id, model) => ({
+      id, type: 'assistant', sessionId: 's', timestamp: '2026-10-20T10:00:00Z',
+      providerData: { model, usage: { prompt_tokens: 10, completion_tokens: 3 } }
+    });
+    const rows = [response('a', 'gpt-5'), response('b', 'gpt-5'), response('a', 'gpt-5.5')];
+    writeFileSync(join(projects, 'turns.jsonl'), rows.map(row => JSON.stringify(row)).join('\n'));
+    for (const directRead of [false, true]) {
+      const { tokenEvents } = await collect(null, { directRead });
+      assert.deepEqual(tokenEvents.map(row => row.model), ['gpt-5.5', 'gpt-5']);
+      assert.deepEqual(tokenEvents.map(row => row.legacyEventIds), [[], []]);
+      assert.notEqual(tokenEvents[0].legacyEventIds, tokenEvents[1].legacyEventIds);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.TOKEN_WORK_CONFIG;
+    else process.env.TOKEN_WORK_CONFIG = previous;
+    resetConfigCache();
     rmSync(dir, { recursive: true, force: true });
   }
 });

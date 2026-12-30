@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import type { ProcessResult } from '../test-support/process.ts';
 import packageJson from '../package.json' with { type: 'json' };
@@ -147,13 +148,47 @@ test('Ctrl+C during startup releases the API port', async () => {
   }
 });
 
+function recordCliRequests(fixture) {
+  // 记录真实 HTTP 请求，检查就绪探测没有先下载完整看板。
+  const probe = join(fixture.dir, 'requests.mjs');
+  const paths = join(fixture.dir, 'paths.txt');
+  writeFileSync(probe, `
+    import { channel } from 'node:diagnostics_channel';
+    import { appendFileSync } from 'node:fs';
+    channel('undici:request:create').subscribe(({ request }) => {
+      appendFileSync(${JSON.stringify(paths)}, request.path + '\\n');
+    });
+  `);
+  fixture.env.NODE_OPTIONS += ' --import=' + pathToFileURL(probe).href;
+  return () => readFileSync(paths, 'utf8').split('\n');
+}
+
+test('live command warms health totals when a startup collection is enabled', async () => {
+  const fixture = createAutoFixture();
+  fixture.env['SCHEDULED_COLLECT_RUN_ON_START'] = 'yes';
+  const paths = recordCliRequests(fixture);
+  const { child, output, cli } = startCli(fixture, ['live']);
+  try {
+    await waitForCliApiPort(child, output, cli);
+    assert.ok(paths().includes('/api/source-health'));
+    assert.ok(!paths().includes('/api/data'));
+  } finally {
+    await stopChild(child);
+    cleanupFixture(fixture);
+  }
+});
+
 test('live command opens the live route without starting an immediate collection', async () => {
   const fixture = createAutoFixture();
+  const paths = recordCliRequests(fixture);
   const { child, output, cli } = startCli(fixture, ['live']);
 
   try {
     const apiPort = await waitForCliApiPort(child, output, cli);
     assert.match(output.stdout, /\[token-work\] UI  http:\/\/127\.0\.0\.1:\d+\/live/);
+    const requests = paths();
+    assert.ok(requests.includes('/api/live'));
+    assert.ok(!requests.includes('/api/data'));
     const data = await waitForData(apiPort);
     assert.equal(data.meta.runtime.counts.tokenEventRows, 0);
     const live = await getJson(apiPort, '/api/live');
@@ -373,3 +408,17 @@ function runNode(argv) {
     child.on('error', error => resolve({ code: 1, stdout, stderr: `${stderr}${error.message}` }));
   });
 }
+
+test('CLI loads import help and report handlers on demand', async () => {
+  const help = await runNode(['src/cli.ts', 'import-usage', '--help']);
+  assert.equal(help.code, 0, help.stderr);
+  assert.match(help.stdout, /daily, weekly, monthly, session, blocks/);
+  const dir = mkdtempSync(join(tmpdir(), 'token-work-lazy-'));
+  try {
+    const report = await runNode(['src/cli.ts', 'report', '--format=json', '--db', join(dir, 'usage.sqlite')]);
+    assert.equal(report.code, 0, report.stderr);
+    assert.ok(JSON.parse(report.stdout));
+  } finally {
+    rmSync(dir, { force: true, recursive: true });
+  }
+});

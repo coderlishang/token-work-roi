@@ -13,7 +13,8 @@ export function buildEvidenceFlywheel({
   workItems = [],
   advisorActions = [],
   evidencePlan = null,
-  coverageBridge = null
+  coverageBridge = null,
+  includeQueues = true
 } = {}) {
   const totals = aggregateSessions(sessions);
   const realTokenReady = totals.sessionCount > 0;
@@ -64,7 +65,7 @@ export function buildEvidenceFlywheel({
       coverageSourcesWithUsage: coverageBridge?.summary?.sourcesWithUsage || 0
     },
     quality,
-    queues: {
+    queues: includeQueues ? {
       highCostGaps: highCostGaps(sessions).slice(0, 10),
       confirmationDrafts: suggestionRows
         .filter(item => !item.canApply && Number(item.confidence || 0) >= 60)
@@ -86,7 +87,7 @@ export function buildEvidenceFlywheel({
         .sort(compareCostThenTokens)
         .slice(0, 10)
         .map(toQueueRow)
-    },
+    } : null,
     nextAction,
     note: 'Evidence Flywheel is derived from local structured metadata, annotations, output links, and Evidence Autopilot suggestions. It does not read conversation content.'
   };
@@ -95,7 +96,7 @@ export function buildEvidenceFlywheel({
 function buildQualitySummary({ sessions, evidencePlan, manualEvidence, autoEvidence, suggestionRows }) {
   const directWriteCount = Number(evidencePlan?.canApplyCount || 0);
   const draftCount = Number(evidencePlan?.draftCount || 0);
-  const blockedCount = suggestionRows.filter(item => !item.canApply && Number(item.confidence || 0) < 60).length;
+  const blockedCount = evidencePlan?.blockedCount ?? suggestionRows.filter(item => !item.canApply && Number(item.confidence || 0) < 60).length;
   const missingCount = Math.max(0, sessions.length - manualEvidence.length - autoEvidence.length);
   return {
     directWriteCount,
